@@ -1,7 +1,8 @@
 name: Build desktop apps and publish a release
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+    paths: ['web/**', 'desktop/**', 'scripts/**', '.github/workflows/release.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -35,21 +36,37 @@ jobs:
           if-no-files-found: warn
   release:
     needs: desktop
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Read version
+        id: v
+        run: echo "tag=v$(node -p "require('./desktop/package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Zip the web app (run anywhere)
         run: |
           mkdir -p out
-          cp -r web scripts README.md LICENSE out/ 2>/dev/null || true
-          (cd out && zip -qr ../Clipmint-web-${{ github.ref_name }}.zip .)
+          cp -r web scripts README.md LICENSE THIRD_PARTY_NOTICES.md out/
+          (cd out && zip -qr ../Clipmint-web-${{ steps.v.outputs.tag }}.zip .)
       - uses: actions/download-artifact@v4
         with: { path: dl, merge-multiple: true }
       - uses: softprops/action-gh-release@v2
         with:
-          name: Clipmint ${{ github.ref_name }}
-          generate_release_notes: true
+          tag_name: ${{ steps.v.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Clipmint ${{ steps.v.outputs.tag }}
+          make_latest: true
+          body: |
+            **Easiest:** use the web app — https://bennettc1213.github.io/clipmint-app/ (works on any device, installable).
+
+            | Download | For |
+            | --- | --- |
+            | `Clipmint-…-win-x64.exe` / `win-arm64.exe` | Windows installer |
+            | `Clipmint-…-windows-portable.exe` | Windows, no install |
+            | `Clipmint-…-mac-universal.dmg` | macOS (Intel + Apple silicon) |
+            | `.AppImage` / `.deb` | Linux and ChromeOS Linux |
+            | `Clipmint-web-….zip` | Run locally on anything (see README) |
+
+            Apps aren't code-signed yet: on Windows click *More info → Run anyway*; on macOS right-click the app → *Open*.
           files: |
             dl/*
-            Clipmint-web-${{ github.ref_name }}.zip
+            Clipmint-web-${{ steps.v.outputs.tag }}.zip
