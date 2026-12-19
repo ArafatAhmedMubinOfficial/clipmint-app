@@ -1,0 +1,1629 @@
+/* Clipmint — long video to short clips, entirely in the browser.
+   Pipeline: decode audio -> Whisper (worker) -> Claude picks + scores clips -> face tracking -> canvas render -> MediaRecorder export */
+{
+const $ = (id) => document.getElementById(id);
+const S = {
+  file: null, url: '', duration: 0, vw: 1280, vh: 720,
+  segments: [], words: [], clips: [], importedSegs: null,
+  current: null, playing: false, exporting: false,
+};
+
+/* ---------- caption templates ---------- */
+const TEMPLATES = {
+  hustle:    { name: 'Hustle',      font: '900 {s}px Montserrat, sans-serif', per: 3, upper: true, stroke: 0.2, shadow: 0.06, entry: 'pop', activeColor: true, activeScale: 0.1, altKw: true, hi: '#ffd600', hi2: '#2bff88' },
+  bounce:    { name: 'Bounce',      font: '400 {s}px "Luckiest Guy", sans-serif', per: 2, upper: true, stroke: 0.24, shadow: 0.09, entry: 'pop', activeColor: true, activeScale: 0.16, tilt: true, altKw: true, kwScale: 0.1, scale: 1.12, hi: '#ffe600', hi2: '#39ff6a' },
+  highlight: { name: 'Highlighter', font: '400 {s}px "Archivo Black", sans-serif', per: 3, upper: true, stroke: 0.13, entry: 'pop', box: true, boxText: '#000', activeScale: 0.06, hi: '#a6ff00', hi2: '#ff6a3d' },
+  neon:      { name: 'Neon',        font: '800 {s}px Poppins, sans-serif', per: 3, upper: false, glow: true, activeColor: true, entry: 'fade', shadow: 0.03, activeScale: 0.06, hi: '#00e5ff', hi2: '#ff3df0' },
+  deepdive:  { name: 'Deep Dive',   font: '700 {s}px Poppins, sans-serif', per: 6, upper: false, lower: true, dim: true, activeColor: true, shadow: 0.05, entry: 'slide', scale: 0.86, lh: 1.22, hi: '#6ef3ff', hi2: '#ffd23f' },
+  karaoke:   { name: 'Karaoke',     font: '800 {s}px Montserrat, sans-serif', per: 5, upper: false, wipe: true, stroke: 0.16, entry: 'fade', scale: 0.9, hi: '#19e08a', hi2: '#ffd23f' },
+  cinema:    { name: 'Cinema',      font: '400 {s}px "Bebas Neue", sans-serif', per: 3, upper: true, reveal: true, spacing: 0.04, shadow: 0.08, entry: 'none', scale: 1.35, lh: 1.0, hi: '#ffcc33', hi2: '#ff5a36' },
+  marker:    { name: 'Marker',      font: '400 {s}px "Permanent Marker", sans-serif', per: 3, upper: false, stroke: 0.14, underline: true, entry: 'pop', activeScale: 0.08, hi: '#ffe14d', hi2: '#ff4d6d' },
+  clean:     { name: 'Clean',       font: '700 {s}px Figtree, sans-serif', per: 7, upper: false, pill: 'rgba(0,0,0,.62)', activeColor: true, entry: 'fade', scale: 0.78, lh: 1.3, hi: '#ffe14d', hi2: '#7dffb2' },
+};
+const tplSel = $('tpl');
+tplSel.innerHTML = Object.entries(TEMPLATES).map(([k, t]) => `<option value="${k}">${t.name}</option>`).join('');
+
+/* ---------- helpers ---------- */
+const fmt = (s) => { s = Math.max(0, s); const m = Math.floor(s / 60), x = Math.floor(s % 60); return `${m}:${String(x).padStart(2, '0')}`; };
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+const FILLER = /^(um+|uh+|uhm+|erm+|ah+|hmm+|mm+)[.,!?]*$/i;
+const scoreColor = (v) => v >= 85 ? '#12b76a' : v >= 70 ? '#7fd858' : v >= 55 ? '#f5b83d' : '#f07a4f';
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ---------- Claude availability ---------- */
+let sampleFn = null, downloads = null;
+// Standalone mode (GitHub Pages, desktop app, local server): no Claude artifact runtime, so AI runs on the
+// viewer's own API key (free Groq/Gemini tiers work) and files save through a normal browser download.
+const STANDALONE = !window.claude;
+const AI_PROVIDERS = {
+  off:        { name: 'Off — offline scoring' },
+  groq:       { name: 'Groq (free tier)', base: 'https://api.groq.com/openai/v1', keyUrl: 'https://console.groq.com/keys', pick: /llama-3\.3-70b|llama.*70b|gpt-oss-120b|qwen|llama/i },
+  gemini:     { name: 'Google Gemini (free tier)', base: 'https://generativelanguage.googleapis.com/v1beta/openai', keyUrl: 'https://aistudio.google.com/apikey', pick: /gemini-.*flash/i },
+  anthropic:  { name: 'Claude API (Anthropic)', base: 'https://api.anthropic.com/v1', keyUrl: 'https://console.anthropic.com/settings/keys', pick: /sonnet|haiku/i },
+  openai:     { name: 'OpenAI', base: 'https://api.openai.com/v1', keyUrl: 'https://platform.openai.com/api-keys', pick: /gpt-.*mini|gpt-4o/i },
+  openrouter: { name: 'OpenRouter', base: 'https://openrouter.ai/api/v1', keyUrl: 'https://openrouter.ai/keys', pick: /free/i },
+};
+function aiCfg() { try { return JSON.parse(localStorage.getItem('clipmint-ai') || 'null') || { provider: 'off' }; } catch { return { provider: 'off' }; } }
+function aiHeaders(c) {
+  if (c.provider === 'anthropic') return { 'x-api-key': c.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', 'content-type': 'application/json' };
+  return { Authorization: 'Bearer ' + c.key, 'content-type': 'application/json' };
+}
+async function aiModels(c) {
+  const P = AI_PROVIDERS[c.provider];
+  const r = await fetch(P.base + '/models', { headers: aiHeaders(c) });
+  if (!r.ok) throw new Error(r.status === 401 || r.status === 403 ? 'That key was not accepted' : 'Could not reach ' + P.name + ' (' + r.status + ')');
+  const j = await r.json();
+  return (j.data || j.models || []).map((m) => String(m.id || m.name || '').replace(/^models\//, '')).filter(Boolean).sort();
+}
+function parseJSONText(t) {
+  t = String(t).replace(/```(json)?/g, '').trim();
+  try { return JSON.parse(t); } catch {}
+  const a = Math.min(...['{', '['].map((ch) => { const i = t.indexOf(ch); return i < 0 ? 1e9 : i; })), b = Math.max(t.lastIndexOf('}'), t.lastIndexOf(']'));
+  if (a < 1e9 && b > a) return JSON.parse(t.slice(a, b + 1));
+  throw new Error('AI answer was not JSON');
+}
+function makeSample(c) {
+  const P = AI_PROVIDERS[c.provider];
+  const call = async (prompt) => {
+    let r;
+    if (c.provider === 'anthropic') r = await fetch(P.base + '/messages', { method: 'POST', headers: aiHeaders(c), body: JSON.stringify({ model: c.model, max_tokens: 4096, messages: [{ role: 'user', content: prompt }] }) });
+    else r = await fetch(P.base + '/chat/completions', { method: 'POST', headers: aiHeaders(c), body: JSON.stringify({ model: c.model, temperature: 0.4, messages: [{ role: 'system', content: 'Reply with valid JSON only.' }, { role: 'user', content: prompt }] }) });
+    if (r.status === 429) throw { code: 'rate_limited', message: 'Rate limited' };
+    if (!r.ok) throw new Error(P.name + ' error ' + r.status);
+    const j = await r.json();
+    return c.provider === 'anthropic' ? (j.content || []).map((x) => x.text || '').join('') : j.choices?.[0]?.message?.content || '';
+  };
+  const f = async (input) => ({ text: await call(typeof input === 'string' ? input : input.map((m) => m.content).join('\n\n')), truncated: false });
+  f.json = async (prompt) => parseJSONText(await call(prompt));
+  return f;
+}
+function setBadge() {
+  const c = aiCfg();
+  $('aiBadge').textContent = !STANDALONE ? (sampleFn ? 'Claude connected' : 'Offline scoring') : sampleFn ? `AI: ${AI_PROVIDERS[c.provider].name.split(' (')[0]}` : 'Offline scoring · add AI';
+}
+function applyAI() { const c = aiCfg(); sampleFn = c.provider !== 'off' && c.key && c.model ? makeSample(c) : null; setBadge(); }
+(async () => {
+  if (STANDALONE) {
+    applyAI();
+    downloads = { save: async ({ filename, data }) => {
+      const blob = data instanceof Blob ? data : new Blob([data]);
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename.replace(/\.srt\.txt$/, '.srt');
+      document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+      return { status: 'saved' };
+    } };
+    return;
+  }
+  try { sampleFn = await window.claude?.use?.('sample'); } catch {}
+  setBadge();
+  try { downloads = await window.claude?.use?.('downloads'); } catch {}
+})();
+/* AI settings dialog (standalone builds) */
+{
+  const m = $('aiModal'), prov = $('aiProv'), key = $('aiKey'), model = $('aiModel'), note = $('aiNote'), link = $('aiLink');
+  prov.innerHTML = Object.entries(AI_PROVIDERS).map(([k, v]) => `<option value="${k}">${v.name}</option>`).join('');
+  const show = () => { const p = prov.value; $('aiKeyRow').hidden = p === 'off'; link.hidden = p === 'off'; if (AI_PROVIDERS[p].keyUrl) { link.href = AI_PROVIDERS[p].keyUrl; link.textContent = 'Get a ' + AI_PROVIDERS[p].name.split(' (')[0] + ' key'; } };
+  $('aiBadge').addEventListener('click', () => {
+    if (!STANDALONE) { window.CM?.toast(sampleFn ? 'Using Claude through this artifact' : 'Claude is not available in this view', sampleFn ? 'ok' : 'err'); return; }
+    const c = aiCfg(); prov.value = c.provider; key.value = c.key || ''; model.innerHTML = c.model ? `<option>${c.model.replace(/[<>&"]/g, '')}</option>` : ''; note.textContent = ''; show(); m.hidden = false;
+  });
+  prov.addEventListener('change', () => { model.innerHTML = ''; show(); });
+  $('aiTest').onclick = async () => {
+    const c = { provider: prov.value, key: key.value.trim() }; if (!c.key) { note.textContent = 'Paste a key first.'; return; }
+    note.textContent = 'Connecting…';
+    try {
+      const list = await aiModels(c);
+      if (!list.length) throw new Error('No models returned');
+      const best = list.find((x) => AI_PROVIDERS[c.provider].pick.test(x)) || list[0];
+      model.innerHTML = list.map((x) => `<option${x === best ? ' selected' : ''}>${x.replace(/[<>&"]/g, '')}</option>`).join('');
+      note.textContent = `Connected · ${list.length} models. Pick one, then Save.`;
+    } catch (e) { note.textContent = e.message || 'Could not connect'; }
+  };
+  $('aiSave').onclick = () => {
+    const c = { provider: prov.value, key: key.value.trim(), model: model.value };
+    if (c.provider !== 'off' && (!c.key || !c.model)) { note.textContent = 'Connect first so a model is chosen.'; return; }
+    try { localStorage.setItem('clipmint-ai', JSON.stringify(c)); } catch {}
+    applyAI(); m.hidden = true; window.CM?.toast(c.provider === 'off' ? 'AI off — offline scoring' : 'AI connected');
+  };
+  $('aiClose').onclick = () => m.hidden = true;
+}
+
+/* ---------- home: file selection ---------- */
+const zone = $('zone'), drop = $('drop');
+zone.onclick = () => $('file').click();
+zone.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } };
+$('file').onchange = (e) => e.target.files[0] && pickFile(e.target.files[0]);
+['dragenter', 'dragover'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) pickFile(f); });
+$('srtBtn').onclick = () => $('srt').click();
+$('srt').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  S.importedSegs = parseSubs(await f.text());
+  $('srtName').textContent = S.importedSegs.length ? `${f.name} · ${S.importedSegs.length} lines` : 'Could not read that file';
+  if (!S.importedSegs.length) S.importedSegs = null;
+};
+
+function pickFile(f) {
+  if (!/^(video|audio)\//.test(f.type) && !/\.(mp4|mov|webm|mkv|m4v|mp3|wav|m4a)$/i.test(f.name)) return;
+  S.file = f;
+  if (S.url) URL.revokeObjectURL(S.url);
+  S.url = URL.createObjectURL(f);
+  zone.innerHTML = '';
+  const v = el('video'); v.src = S.url; v.muted = true; v.playsInline = true; v.autoplay = true; v.loop = true;
+  zone.append(v, el('div', 'fname', `${f.name} · ${(f.size / 1048576).toFixed(0)} MB`));
+  $('goBtn').disabled = false;
+}
+
+drop.addEventListener('submit', (e) => { e.preventDefault(); if (S.file) run(); });
+$('newBtn').onclick = () => { stopPlay(); $('results').hidden = true; $('work').hidden = true; $('home').hidden = false; $('newBtn').hidden = true; };
+
+/* ---------- subtitle import ---------- */
+function parseSubs(txt) {
+  const out = [];
+  const t2s = (t) => { const m = t.trim().replace(',', '.').split(':').map(Number); return m.length === 3 ? m[0] * 3600 + m[1] * 60 + m[2] : m[0] * 60 + m[1]; };
+  for (const block of txt.replace(/\r/g, '').split(/\n\n+/)) {
+    const lines = block.split('\n');
+    const i = lines.findIndex((l) => l.includes('-->'));
+    if (i < 0) continue;
+    const [a, b] = lines[i].split('-->');
+    const text = lines.slice(i + 1).join(' ').replace(/<[^>]+>/g, '').trim();
+    if (!text) continue;
+    const s = t2s(a), e = t2s(b.split(' ').filter(Boolean)[0]);
+    out.push({ s, e, text, words: spread(text, s, e) });
+  }
+  return out;
+}
+function spread(text, s, e) {
+  const parts = text.split(/\s+/).filter(Boolean), w = parts.map((p) => Math.max(2, p.length + 1)), tot = w.reduce((a, b) => a + b, 0);
+  let t = s; return parts.map((p, i) => { const d = (e - s) * w[i] / tot; const o = { w: p, s: t, e: t + d }; t += d; return o; });
+}
+
+/* ---------- progress UI ---------- */
+const STAGES = [['audio', 'Extract audio'], ['model', 'Load speech model'], ['asr', 'Transcribe'], ['ai', 'Find viral moments'], ['thumbs', 'Build previews']];
+function initStages(skipAsr) {
+  $('stages').innerHTML = '';
+  for (const [k, n] of STAGES) {
+    const d = el('div', 'stage'); d.id = 'st-' + k;
+    d.append(el('span', 'dot'), el('span', '', n), el('em', '', skipAsr && (k === 'model' || k === 'asr' || k === 'audio') ? 'skipped' : ''));
+    if (k === 'asr') { const b = el('div', 'bar'); b.append(el('i')); d.append(b); }
+    $('stages').append(d);
+  }
+  $('errBox').hidden = true;
+}
+function stage(k, st, note) {
+  const d = $('st-' + k); if (!d) return;
+  d.className = 'stage ' + (st || '');
+  if (note != null) d.querySelector('em').textContent = note;
+}
+
+/* ---------- main run ---------- */
+async function run() {
+  $('home').hidden = true; $('work').hidden = false; $('results').hidden = true; $('empty').hidden = true;
+  const skip = !!S.importedSegs;
+  initStages(skip);
+  try {
+    await loadMedia();
+    if (skip) {
+      S.segments = S.importedSegs;
+      ['audio', 'model', 'asr'].forEach((k) => stage(k, 'ok'));
+    } else {
+      const cached = await cacheGet(cacheKey(S.file));
+      if (cached) {
+        S.segments = cached.segments; S.silences = cached.silences;
+        ['audio', 'model'].forEach((k) => stage(k, 'ok', 'saved'));
+        stage('asr', 'ok', 'loaded from your device');
+      } else {
+        stage('audio', 'on');
+        const audio = await decodeAudio(S.file);
+        S.silences = findSilences(audio);
+        stage('audio', 'ok', fmt(audio.length / 16000));
+        S.segments = await transcribe(audio);
+        cachePut(cacheKey(S.file), { segments: S.segments, silences: S.silences });
+      }
+    }
+    S.words = [];
+    S.segments.forEach((sg, si) => sg.words.forEach((w) => S.words.push({ ...w, si, id: S.words.length })));
+    if (!S.words.length) throw new Error('No speech was found in this video. Clipmint needs spoken audio to pick moments.');
+    stage('ai', 'on', sampleFn ? 'Claude is reading the transcript…' : 'scoring locally');
+    let clips = null;
+    if (sampleFn) {
+      try { clips = await aiClips(); } catch (err) { console.warn(err); stage('ai', 'on', 'Claude unavailable, scoring locally'); }
+    }
+    if (!clips || !clips.length) clips = localClips();
+    if (!clips.length) clips = localClips([Math.min(8, S.duration * 0.3), Math.max(15, Math.min(90, S.duration))]);
+    S.clips = clips.map(finishClip);
+    stage('ai', 'ok', `${S.clips.length} clips`);
+    stage('thumbs', 'on');
+    showResults();
+    for (const c of S.clips) await drawThumb(c);
+    stage('thumbs', 'ok');
+    trackAll();
+  } catch (err) {
+    console.error(err);
+    const b = $('errBox'); b.hidden = false; b.textContent = 'Something went wrong: ' + (err.message || err);
+    document.querySelectorAll('.stage.on').forEach((d) => d.className = 'stage err');
+    $('newBtn').hidden = false;
+  }
+}
+
+function loadMedia() {
+  return new Promise((res, rej) => {
+    const vA = $('vA'), vP = $('vP');
+    vA.src = S.url; vP.src = S.url;
+    vA.onloadedmetadata = () => { S.duration = vA.duration; S.vw = vA.videoWidth || 1280; S.vh = vA.videoHeight || 720; res(); };
+    vA.onerror = () => rej(new Error('This browser cannot play that video file. Try MP4 (H.264).'));
+  });
+}
+
+async function decodeAudio(file) {
+  const buf = await file.arrayBuffer();
+  const ac = new OfflineAudioContext(1, 1, 16000);
+  let ab;
+  try { ab = await ac.decodeAudioData(buf); } catch { throw new Error('Could not read the audio track. Try an MP4 with AAC audio.'); }
+  return ab.getChannelData(0);
+}
+
+// silent stretches (for jump cuts), from 50 ms loudness frames
+function findSilences(a) {
+  const F = 800, n = Math.floor(a.length / F), rms = new Float32Array(n);
+  for (let i = 0; i < n; i++) { let q = 0; for (let j = i * F; j < (i + 1) * F; j += 4) q += a[j] * a[j]; rms[i] = Math.sqrt(q / (F / 4)); }
+  const sorted = Float32Array.from(rms).sort(), p80 = sorted[Math.floor(n * 0.8)] || 0;
+  const thr = Math.max(0.004, p80 * 0.12), out = [];
+  let st = -1;
+  for (let i = 0; i <= n; i++) {
+    const quiet = i < n && rms[i] < thr;
+    if (quiet && st < 0) st = i;
+    if (!quiet && st >= 0) { if (i - st >= 8) out.push([st * 0.05, i * 0.05]); st = -1; }
+  }
+  return out;
+}
+let worker = null;
+function transcribe(audio) {
+  return new Promise((res, rej) => {
+    stage('model', 'on', 'first run downloads ~45 MB');
+    worker = worker || new Worker(new URL('worker.js', location.href), { type: 'module' });
+    const loads = {};
+    const t0 = performance.now();
+    worker.onmessage = (e) => {
+      const d = e.data;
+      if (d.type === 'load') { loads[d.file] = d.progress; const avg = Object.values(loads).reduce((a, b) => a + b, 0) / Math.max(1, Object.keys(loads).length); stage('model', 'on', `${avg.toFixed(0)}%`); }
+      else if (d.type === 'ready') { stage('model', 'ok'); stage('asr', 'on', 'starting…'); }
+      else if (d.type === 'progress') {
+        const pct = d.done * 100, el2 = (performance.now() - t0) / 1000, eta = d.done > 0.02 ? el2 / d.done - el2 : 0;
+        $('st-asr').querySelector('.bar i').style.width = pct + '%';
+        stage('asr', 'on', `${pct.toFixed(0)}%` + (eta > 5 ? ` · ~${fmt(eta)} left` : ''));
+      } else if (d.type === 'done') { stage('asr', 'ok', `${d.segments.length} lines`); res(d.segments); }
+      else if (d.type === 'error') rej(new Error(d.message));
+    };
+    worker.onerror = (e) => rej(new Error(e.message || 'Speech model failed to start'));
+    const lang = $('lang').value;
+    worker.postMessage({ type: 'transcribe', audio, language: lang }, [audio.buffer]);
+  });
+}
+
+/* ---------- clip selection: Claude ---------- */
+function lengthRange() {
+  const v = $('len').value;
+  if (v === 'auto') return [20, 90];
+  const [a, b] = v.split('-').map(Number); return [a, b];
+}
+function wantedCount() {
+  const v = $('count').value;
+  if (v !== 'auto') return +v;
+  return clamp(Math.round(S.duration / 240) + 3, 3, 15);
+}
+
+async function aiClips() {
+  const [lo, hi] = lengthRange(), n = wantedCount();
+  const lines = S.segments.map((s) => `[${s.s.toFixed(1)}-${s.e.toFixed(1)}] ${s.text}`).join('\n');
+  const focus = $('prompt').value.trim();
+  const prompt = `You are the clip-selection engine of a short-form video tool (like OpusClip). From the timestamped transcript of a ${fmt(S.duration)} ${$('genre').value === 'auto' ? '' : $('genre').value + ' '}video, choose the ${n} best standalone moments to post as TikTok / Reels / Shorts.
+
+Rules:
+- Each clip must be between ${lo} and ${hi} seconds long and make sense on its own with no prior context.
+- Start exactly on a strong hook (a bold claim, question, surprising fact, conflict, or emotional line) — never mid-thought. End on a payoff or punchline, not mid-sentence.
+- Use only timestamps that exist in the transcript (start = a line's start time, end = a line's end time).
+- Clips must not overlap. Prefer variety of topics.
+${focus ? `- The user wants moments matching: "${focus}". Only pick moments relevant to that.\n` : ''}
+Score each clip 0-99 on: hook (first 3 seconds stop the scroll), flow (coherent, no dead air), value (insight, emotion, humor or story payoff), trend (fits what performs on short-form now). virality = weighted overall 0-99 (hook 35%, value 30%, flow 20%, trend 15%). Be honest and spread the scores; not every clip is 90+.
+
+Return ONLY JSON:
+{"clips":[{"start":12.3,"end":58.1,"title":"punchy 3-8 word title","hook_text":"on-screen hook, max 8 words","virality":87,"hook":90,"flow":82,"value":88,"trend":80,"why":"one sentence on why this will perform","caption":"1-2 sentence social post caption","hashtags":["#tag1","#tag2","#tag3"],"keywords":["money","never","doubled"],"emojis":[{"word":"money","emoji":"💰"}]}]}
+
+For captions: "keywords" = 6-12 single words copied exactly from inside that clip's transcript that a pro editor would color-highlight (numbers, power words, names, the punchline word). "emojis" = 2-5 entries, each pairing one exact word from inside the clip with one fitting emoji.
+
+Transcript:
+${lines}`;
+  let val;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { val = await sampleFn.json(prompt, { modelTier: 'default' }); break; }
+    catch (err) {
+      if (err?.code === 'rate_limited' && attempt === 0) { await wait(4000); continue; }
+      throw err;
+    }
+  }
+  const arr = Array.isArray(val) ? val : val?.clips;
+  if (!Array.isArray(arr)) throw new Error('Unexpected AI response');
+  const out = [];
+  for (const c of arr) {
+    let s = +c.start, e = +c.end;
+    if (!isFinite(s) || !isFinite(e) || e <= s) continue;
+    [s, e] = snap(s, e);
+    if (e - s < Math.min(8, lo * 0.5)) continue;
+    if (out.some((o) => s < o.end - 1 && e > o.start + 1)) continue;
+    out.push({
+      start: s, end: e, title: String(c.title || 'Untitled clip').slice(0, 90), hookText: String(c.hook_text || c.title || '').slice(0, 70),
+      score: clamp(Math.round(+c.virality || 0), 1, 99),
+      sub: { Hook: clamp(+c.hook || 0, 0, 99), Flow: clamp(+c.flow || 0, 0, 99), Value: clamp(+c.value || 0, 0, 99), Trend: clamp(+c.trend || 0, 0, 99) },
+      why: String(c.why || ''), caption: String(c.caption || ''), tags: (Array.isArray(c.hashtags) ? c.hashtags : []).map(String).slice(0, 8),
+      kw: (Array.isArray(c.keywords) ? c.keywords : []).map(String).slice(0, 14),
+      emo: (Array.isArray(c.emojis) ? c.emojis : []).filter((e) => e && e.word && e.emoji).map((e) => ({ word: String(e.word), emoji: String(e.emoji).slice(0, 8) })).slice(0, 6),
+    });
+  }
+  return out;
+}
+
+// snap to sentence/segment boundaries so clips never start or end mid-word
+function snap(s, e) {
+  const segs = S.segments;
+  let a = segs.reduce((best, g) => Math.abs(g.s - s) < Math.abs(best - s) ? g.s : best, segs[0].s);
+  let b = segs.reduce((best, g) => Math.abs(g.e - e) < Math.abs(best - e) ? g.e : best, segs[segs.length - 1].e);
+  if (b <= a) b = Math.min(S.duration, a + (e - s));
+  return [Math.max(0, a - 0.05), Math.min(S.duration || b + 0.2, b + 0.25)];
+}
+
+/* ---------- clip selection: local fallback ---------- */
+const HOOK_WORDS = /\b(secret|mistake|never|always|truth|why|how|stop|biggest|worst|best|crazy|insane|million|money|nobody|everyone|wrong|actually|literally|imagine|story|problem|hack|lesson|learned|realized|important|here's|this is|you need|don't)\b/gi;
+function localClips(range) {
+  const [lo, hi] = range || lengthRange(), n = wantedCount(), segs = S.segments, cand = [];
+  for (let i = 0; i < segs.length; i++) {
+    let j = i, txt = '';
+    while (j < segs.length && segs[j].e - segs[i].s < hi) { txt += ' ' + segs[j].text; if (segs[j].e - segs[i].s >= lo && /[.!?]$/.test(segs[j].text)) break; j++; }
+    j = Math.min(j, segs.length - 1);
+    const dur = segs[j].e - segs[i].s; if (dur < lo * 0.7) continue;
+    const first = segs[i].text;
+    const hook = clamp(45 + (first.match(HOOK_WORDS) || []).length * 12 + (/\?/.test(first) ? 12 : 0) + (/\d/.test(first) ? 8 : 0), 0, 99);
+    const words = txt.split(/\s+/).length, wps = words / dur;
+    const flow = clamp(40 + Math.min(45, wps * 16) - (txt.match(/\b(um|uh)\b/gi) || []).length * 4, 0, 99);
+    const value = clamp(45 + (txt.match(HOOK_WORDS) || []).length * 5 + (txt.match(/\d+/g) || []).length * 3, 0, 99);
+    const trend = clamp(50 + (/\byou\b/i.test(first) ? 12 : 0) + (dur < 45 ? 10 : 0), 0, 99);
+    const score = Math.round(hook * .35 + value * .3 + flow * .2 + trend * .15);
+    cand.push({ start: segs[i].s, end: segs[j].e + 0.2, score, sub: { Hook: hook, Flow: Math.round(flow), Value: value, Trend: trend }, first });
+  }
+  cand.sort((a, b) => b.score - a.score);
+  const out = [];
+  for (const c of cand) {
+    if (out.length >= n) break;
+    if (out.some((o) => c.start < o.end && c.end > o.start)) continue;
+    const t = c.first.split(/\s+/).slice(0, 7).join(' ').replace(/[,.;:]$/, '');
+    out.push({ ...c, title: t, hookText: t, why: 'Picked locally from hook words, pacing and payoff density.', caption: c.first, tags: ['#shorts', '#podcast', '#viral'] });
+  }
+  return out;
+}
+
+const EMOJI = { money: '💰', cash: '💵', revenue: '💰', rich: '🤑', price: '🏷️', prices: '🏷️', pricing: '🏷️', fire: '🔥', hot: '🔥', secret: '🤫', mistake: '❌', mistakes: '❌', wrong: '❌', never: '🚫', stop: '🛑', truth: '💯', time: '⏰', year: '📅', years: '📅', grow: '📈', growth: '📈', doubled: '📈', double: '📈', win: '🏆', best: '🏆', love: '❤️', brain: '🧠', idea: '💡', think: '🤔', why: '🤔', crazy: '🤯', insane: '🤯', life: '✨', change: '🔄', work: '💼', business: '💼', company: '🏢', team: '👥', hire: '🤝', assistant: '🤝', people: '👥', start: '🚀', launch: '🚀', fast: '⚡', lesson: '📚', learn: '📚', phone: '📱', inbox: '📥', calendar: '📅', goal: '🎯', focus: '🎯', happy: '😄', funny: '😂', sad: '😢', scared: '😱', health: '💪', strong: '💪' };
+const HOOK_ONE = new RegExp(HOOK_WORDS.source, 'i');
+function autoStyle(c) {
+  if (c.kw && c.kw.length) return;
+  const ws = S.words.filter((w) => w.s >= c.start && w.e <= c.end).map((w) => w.w);
+  const kws = new Set(), emo = [];
+  for (const w of ws) {
+    const n = w.toLowerCase().replace(/[^a-z0-9']/g, '');
+    if (!n) continue;
+    if (HOOK_ONE.test(n) || /^\d/.test(n) || (n.length >= 9)) kws.add(n);
+    if (EMOJI[n] && emo.length < 4 && !emo.some((e) => e.word === n)) emo.push({ word: n, emoji: EMOJI[n] });
+  }
+  c.kw = [...kws].slice(0, 10); c.emo = emo;
+}
+function loadBrand() { try { return JSON.parse(localStorage.getItem('clipmint-brand') || 'null'); } catch { return null; } }
+function finishClip(c, i) {
+  autoStyle(c);
+  const T = TEMPLATES[tplSel.value];
+  const o = { tpl: tplSel.value, hi: T.hi, hi2: T.hi2, fg: '#ffffff', pos: 70, size: 100, filler: true, upper: T.upper, hook: true, prog: true,
+    keywords: true, emojis: true, cutPauses: true, sfxLevel: 'subtle', zoomStyle: 'smart',
+    aspect: $('aspect').value, layout: 'auto', trackMode: 'face', zoom: 100, manualX: 0.5,
+    logoId: '', logoPos: 'tr', logoSize: 14, logoOp: 90, cta: 'Follow for more', ctaOn: false, enhance: true, music: false, musicVol: 22 };
+  const brand = loadBrand();
+  if (brand && brand.tpl in TEMPLATES) Object.assign(o, brand, { aspect: $('aspect').value });
+  if (!['smart', 'punch', 'off'].includes(o.zoomStyle)) o.zoomStyle = 'smart';
+  if (!['subtle', 'punchy', 'off'].includes(o.sfxLevel)) o.sfxLevel = 'subtle';
+  return { id: 'c' + i, ...c, track: null, faces2: 0, o, edits: {} };
+}
+/* ---------- results ---------- */
+function showResults() {
+  $('work').hidden = true; $('results').hidden = false; $('newBtn').hidden = false;
+  const avg = S.clips.reduce((a, c) => a + c.score, 0) / Math.max(1, S.clips.length);
+  $('rTitle').textContent = `${S.clips.length} clip${S.clips.length === 1 ? '' : 's'} from ${S.file.name.replace(/\.[^.]+$/, '')}`;
+  $('rSub').textContent = `Source ${fmt(S.duration)} · average virality ${avg.toFixed(0)} · ${sampleFn ? 'picked and scored by Claude' : 'scored locally'}`;
+  renderGrid();
+}
+$('sortBy').onchange = renderGrid;
+function renderGrid() {
+  const g = $('grid'); g.innerHTML = '';
+  const list = [...S.clips].sort((a, b) => $('sortBy').value === 'time' ? a.start - b.start : b.score - a.score);
+  list.forEach((c, idx) => {
+    const card = el('article', 'clip spot'); card.style.animationDelay = (idx * 0.06) + 's';
+    const th = el('div', 'thumb'); th.onclick = () => openEditor(c);
+    if (!c.thumb) { c.thumb = document.createElement('canvas'); }
+    th.append(c.thumb);
+    const play = el('div', 'play'); const ps = el('span'); ps.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16"><path d="M4 2.5v11l9-5.5z" fill="#0e100f"/></svg>'; play.append(ps); th.append(play);
+    const sc = el('div', 'score'); sc.title = 'Virality score';
+    const R = 21, C = 2 * Math.PI * R;
+    sc.innerHTML = `<svg viewBox="0 0 50 50"><circle cx="25" cy="25" r="${R}" fill="#0e100fcc" stroke="#ffffff2a" stroke-width="3"/><circle cx="25" cy="25" r="${R}" fill="none" stroke="${scoreColor(c.score)}" stroke-width="3" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C}" style="transition:stroke-dashoffset 1.4s cubic-bezier(.2,.8,.2,1) ${0.2 + idx * 0.06}s"/></svg>`;
+    const num = el('b', '', '0'); sc.append(num);
+    requestAnimationFrame(() => requestAnimationFrame(() => { sc.querySelectorAll('circle')[1].style.strokeDashoffset = C * (1 - c.score / 100); }));
+    const t0 = performance.now() + idx * 60; const count = (now) => { const k = Math.min(1, Math.max(0, (now - t0) / 1100)); num.textContent = Math.round(c.score * (1 - (1 - k) ** 3)); if (k < 1) requestAnimationFrame(count); }; requestAnimationFrame(count);
+    th.append(sc, el('span', 'dur', fmt(c.end - c.start)));
+    const m = el('div', 'meta');
+    const tk = el('span', 'trk', c.track ? trackLabel(c) : 'Analyzing speakers…'); tk.dataset.trk = c.id;
+    m.append(el('h3', '', c.title), tk);
+    const subs = el('div', 'subs');
+    for (const [k, v] of Object.entries(c.sub)) { const d = el('div', '', k); const b = el('b', '', String(Math.round(v))); const i = el('i'); const u = el('u'); u.style.width = v + '%'; i.append(u); d.prepend(b); d.append(i); subs.append(d); }
+    m.append(subs, el('p', 'why', c.why));
+    const a = el('div', 'acts'); const eb = el('button', '', 'Edit'); eb.onclick = () => openEditor(c);
+    const xb = el('button', 'go', 'Export'); xb.onclick = () => { openEditor(c); exportClip(); };
+    a.append(eb, xb); m.append(a);
+    card.append(th, m); g.append(card);
+  });
+}
+
+/* ---------- seeking helper ---------- */
+function seek(v, t) {
+  return new Promise((r) => {
+    if (Math.abs(v.currentTime - t) < 0.01 && v.readyState >= 2) return r();
+    const done = () => { v.removeEventListener('seeked', done); r(); };
+    v.addEventListener('seeked', done); v.currentTime = t;
+    setTimeout(done, 3000);
+  });
+}
+
+async function drawThumb(c) {
+  const vA = $('vA');
+  await seek(vA, Math.min(c.end - 0.1, c.start + 1.2));
+  const [W, H] = outSize(c.o.aspect, 360);
+  c.thumb.width = W; c.thumb.height = H;
+  drawFrame(c.thumb.getContext('2d'), vA, c, c.start + 1.2, W, H, { noCaptions: false });
+}
+
+/* ---------- face tracking (MediaPipe, runs locally) ---------- */
+let fd = null, fdReady = null;
+function getFD() {
+  if (fdReady) return fdReady;
+  fdReady = (async () => {
+    if (!window.FaceDetection) return null;
+    const urls = {};
+    const keys = Object.keys(await window.Packs.manifest()).filter((k) => k.startsWith('face/'));
+    for (const k of keys) urls[k.slice(5)] = URL.createObjectURL(await window.Packs.loadPacked(k));
+    const f = new window.FaceDetection({ locateFile: (p) => urls[p] || new URL('face/' + p, location.href).href });
+    f.setOptions({ model: 'full', minDetectionConfidence: 0.5 });
+    await f.initialize();
+    fd = f; return f;
+  })().catch((e) => { console.warn('face detection unavailable', e); return null; });
+  return fdReady;
+}
+function detect(f, canvas) {
+  return new Promise((res) => {
+    let done = false;
+    f.onResults((r) => { if (!done) { done = true; res(r.detections || []); } });
+    f.send({ image: canvas }).catch(() => { if (!done) { done = true; res([]); } });
+    setTimeout(() => { if (!done) { done = true; res([]); } }, 2000);
+  });
+}
+
+async function trackAll() {
+  const f = await getFD();
+  for (const c of S.clips) {
+    if (!c.track) await trackClip(c, f);
+    const tk = document.querySelector(`[data-trk="${c.id}"]`);
+    if (tk) tk.textContent = trackLabel(c);
+    await drawThumb(c);
+    if (S.current === c) { $('eTrackNote').textContent = trackNote(c); if (!S.playing) renderAt(curT()); }
+  }
+}
+
+async function trackClip(c, f) {
+  const vA = $('vA'), cw = 256, ch = Math.round(256 * S.vh / S.vw);
+  const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
+  const cx = cv.getContext('2d', { willReadFrequently: true });
+  const step = 0.5, samples = [];
+  let prev = null, two = 0, n = 0;
+  for (let t = c.start; t <= c.end; t += step) {
+    await seek(vA, t);
+    cx.drawImage(vA, 0, 0, cw, ch);
+    let faces = [];
+    if (f) {
+      const det = await detect(f, cv);
+      faces = det.map((d) => ({ x: d.boundingBox.xCenter, y: d.boundingBox.yCenter, w: d.boundingBox.width })).filter((d) => d.w > 0.04).sort((a, b) => b.w - a.w);
+    }
+    // motion energy per column as a fallback signal
+    const img = cx.getImageData(0, 0, cw, ch).data;
+    let mx = null;
+    if (prev) {
+      const col = new Float32Array(cw);
+      for (let y = 0; y < ch; y += 2) for (let x = 0; x < cw; x++) { const i = (y * cw + x) * 4; col[x] += Math.abs(img[i] - prev[i]) + Math.abs(img[i + 1] - prev[i + 1]); }
+      let sum = 0, wsum = 0; for (let x = 0; x < cw; x++) { sum += col[x]; wsum += col[x] * x; }
+      if (sum > cw * ch * 2) mx = wsum / sum / cw;
+    }
+    prev = img;
+    n++;
+    if (faces.length >= 2 && faces[1].w > faces[0].w * 0.55 && Math.abs(faces[0].x - faces[1].x) > 0.25) two++;
+    samples.push({ t, faces: faces.slice(0, 2), mx });
+  }
+  const haveFace = samples.filter((s) => s.faces.length).length;
+  c.trackSrc = haveFace > samples.length * 0.3 ? 'face' : 'motion';
+  c.faces2 = n ? two / n : 0;
+  // primary subject path
+  let last = 0.5; const raw = samples.map((s) => { const v = c.trackSrc === 'face' ? (s.faces[0]?.x ?? null) : s.mx; if (v != null) last = v; return { t: s.t, x: v ?? last, y: s.faces[0]?.y ?? 0.4 }; });
+  // smooth with dead zone + snap on camera cuts
+  const sm = []; let cur = raw[0]?.x ?? 0.5, cy = raw[0]?.y ?? 0.4;
+  for (const r of raw) {
+    const d = r.x - cur;
+    if (Math.abs(d) > 0.22) cur = r.x; else if (Math.abs(d) > 0.03) cur += d * 0.45;
+    cy += (r.y - cy) * 0.4;
+    sm.push({ t: r.t, x: cur, y: cy });
+  }
+  // split-screen faces (left person top, right person bottom)
+  const pairs = samples.map((s) => s.faces.length >= 2 ? [s.faces[0], s.faces[1]].sort((a, b) => a.x - b.x) : null);
+  let la = 0.3, ra = 0.7;
+  c.split = pairs.map((p, i) => { if (p) { la += (p[0].x - la) * 0.5; ra += (p[1].x - ra) * 0.5; } return { t: samples[i].t, a: la, b: ra }; });
+  c.track = sm;
+}
+function trackLabel(c) { return c.trackSrc === 'face' ? (c.faces2 > 0.5 ? 'Reframed · two speakers' : 'Reframed · speaker tracked') : 'Reframed · motion tracked'; }
+function trackNote(c) {
+  if (!c.track) return 'Analyzing speakers…';
+  return c.trackSrc === 'face' ? (c.faces2 > 0.5 ? 'AI found two speakers — Auto uses split screen.' : 'AI is following the main speaker.') : 'No faces found — following on-screen motion.';
+}
+function trackAt(arr, t, key) {
+  if (!arr || !arr.length) return 0.5;
+  let i = 0; while (i < arr.length - 1 && arr[i + 1].t <= t) i++;
+  const a = arr[i], b = arr[Math.min(arr.length - 1, i + 1)];
+  if (b === a || b.t === a.t) return a[key];
+  const k = clamp((t - a.t) / (b.t - a.t), 0, 1); return a[key] + (b[key] - a[key]) * k;
+}
+
+/* ---------- rendering ---------- */
+function outSize(aspect, base) {
+  if (aspect === '9:16') return [even(base * 9 / 16), even(base)];
+  if (aspect === '1:1') return [even(base), even(base)];
+  return [even(base * 16 / 9), even(base)];
+}
+function even(v) { return Math.round(v / 2) * 2; }
+const easeOutBack = (x) => { x = clamp(x, 0, 1); const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2; };
+const easeOut = (x) => 1 - (1 - clamp(x, 0, 1)) ** 3;
+const easeInOut = (x) => { x = clamp(x, 0, 1); return x < 0.5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2; };
+
+const blurC = document.createElement('canvas');
+function drawCrop(ctx, v, cxN, cyN, dx, dy, dw, dh, zoom) {
+  const vw = v.videoWidth || S.vw, vh = v.videoHeight || S.vh;
+  let ch = vh / zoom, cw = ch * dw / dh;
+  if (cw > vw / zoom) { cw = vw / zoom; ch = cw * dh / dw; }
+  const sx = clamp(cxN * vw - cw / 2, 0, vw - cw), sy = clamp(cyN * vh - ch * 0.42, 0, vh - ch);
+  ctx.drawImage(v, sx, sy, cw, ch, dx, dy, dw, dh);
+}
+
+/* ---- editing timeline: pause / filler cuts, zoom beats, sound-effect cues ---- */
+function editPlan(c) {
+  const key = JSON.stringify([c.start, c.end, c.o.cutPauses, c.o.filler, c.o.zoomStyle, c.o.sfxLevel, c.o.hook, c.o.tpl, c.o.keywords, c.o.emojis, c.edits, c.kw, c.emo, c.fxOff]);
+  if (c._plan && c._plan.key === key) return c._plan;
+  const groups = groupsFor(c);
+  // cuts: dead air longer than 0.45s, and filler words when both options are on
+  const cuts = [];
+  if (c.o.cutPauses) {
+    // measured silences (needs the audio pass); fall back to gaps between words
+    const sil = S.silences || [];
+    if (sil.length) {
+      for (const [a, b] of sil) if (b > c.start && a < c.end && b - a > 0.4) cuts.push([Math.max(c.start, a + 0.12), Math.min(c.end, b - 0.08)]);
+    } else {
+      let prevEnd = c.start;
+      for (const w of S.words) {
+        if (w.e <= c.start || w.s >= c.end) continue;
+        if (w.s - prevEnd > 0.45) cuts.push([prevEnd + 0.12, w.s - 0.06]);
+        prevEnd = Math.max(prevEnd, w.e);
+      }
+    }
+    if (c.o.filler) for (const w of S.words) if (w.s >= c.start && w.e <= c.end && FILLER.test(c.edits[w.id] ?? w.w)) cuts.push([w.s, w.e]);
+    cuts.sort((x, y) => x[0] - y[0]);
+    for (let i = cuts.length - 1; i > 0; i--) if (cuts[i][0] <= cuts[i - 1][1]) { cuts[i - 1][1] = Math.max(cuts[i - 1][1], cuts[i][1]); cuts.splice(i, 1); }
+    for (let i = cuts.length - 1; i >= 0; i--) if (cuts[i][1] - cuts[i][0] < 0.15) cuts.splice(i, 1);
+  }
+  // ----- effects, placed like a human editor: few, on purpose, each one removable -----
+  const fx = [], off = new Set(c.fxOff || []);
+  const keptT = (t) => t - cuts.filter(([x, y]) => y <= t).reduce((a2, [x, y]) => a2 + (y - x), 0) - c.start;
+  const kept = (c.end - c.start) - cuts.reduce((a2, [x, y]) => a2 + Math.max(0, y - x), 0);
+  const zs = c.o.zoomStyle, sl = c.o.sfxLevel;
+  // 1) punch-ins on the strongest lines: about one per 8 s of finished clip, never in the hook, 4 s apart
+  if (zs !== 'off') {
+    const cand = [];
+    for (const g of groups) for (const w of g.ws) {
+      if (!w.kw || w.s - c.start < 1.6 || c.end - w.s < 1.2) continue;
+      const n = norm(w.w); let sc = 1;
+      if (/\d/.test(n) || /^(money|million|never|secret|truth|biggest|worst|best|double|doubled|free)$/.test(n)) sc += 2;
+      if (/[!?.]$/.test(w.w)) sc += 1;
+      if (g.ws.length <= 3) sc += 0.5;
+      cand.push({ w, g, sc });
+    }
+    cand.sort((x, y) => y.sc - x.sc);
+    const max = Math.max(1, Math.round(kept / 8)), picked = [];
+    for (const k of cand) { if (picked.length >= max) break; if (picked.some((p2) => Math.abs(p2.w.s - k.w.s) < 4)) continue; picked.push(k); }
+    for (const k of picked) fx.push({ kind: 'punch', t: k.w.s - 0.05, until: Math.min(c.end, k.g.e + 0.5), z: 1.12, label: `Punch-in on “${k.w.w.replace(/[^\p{L}\p{N}$%']/gu, '')}”`, sfx: sl === 'off' ? null : (/\d|\$|money|cash|price/i.test(k.w.w) ? 'ding' : 'impact') });
+  }
+  // 2) zoom cuts: every jump cut toggles the framing so the cut reads as intentional (OpusClip-style)
+  if (zs === 'smart' && cuts.length) {
+    let state = false, last = -9;
+    for (const [, y] of cuts) {
+      if (y - last < 1.8 || y >= c.end - 0.3) continue;
+      state = !state; last = y;
+      fx.push({ kind: 'zoomcut', t: y, z: state ? 1.07 : 1.0, label: state ? 'Zoom cut (in)' : 'Zoom cut (out)', sfx: sl === 'punchy' ? 'swish' : null });
+    }
+  }
+  // 3) emoji pops (quiet) and one soft swish under the hook title
+  for (const g of groups) for (const w of g.ws) if (w.emoji) fx.push({ kind: 'emoji', t: w.s, label: `${w.emoji} pop`, sfx: sl === 'off' ? null : 'pop' });
+  if (c.o.hook && c.hookText && sl !== 'off') fx.push({ kind: 'hook', t: c.start + 0.02, label: 'Hook title swish', sfx: 'swish' });
+  fx.sort((x, y) => x.t - y.t);
+  fx.forEach((e) => { e.key = e.kind + '@' + e.t.toFixed(2); e.on = !off.has(e.key); e.at = keptT(e.t); });
+  // sound spacing: never two effects within 2.5 s (hook and emoji pops are allowed to be closer)
+  const sfx = []; let lastS = -9;
+  for (const e of fx) {
+    if (!e.on || !e.sfx) continue;
+    if (e.t - lastS < (e.kind === 'emoji' ? 1.2 : 2.5)) continue;
+    sfx.push({ t: e.sfx === 'impact' ? e.t + 0.02 : e.t - 0.04, type: e.sfx }); lastS = e.t;
+  }
+  c._plan = { key, groups, cuts, fx, sfx, kept };
+  return c._plan;
+}
+function cutAt(c, t) { return editPlan(c).cuts.find(([a, b]) => t >= a && t < b) || null; }
+function zoomAt(c, t) {
+  const p = editPlan(c);
+  let z = 1;
+  for (const e of p.fx) {
+    if (!e.on) continue;
+    if (e.kind === 'zoomcut' && e.t <= t) z = e.z;            // stepped framing between cuts
+  }
+  for (const e of p.fx) {
+    if (!e.on || e.kind !== 'punch' || t < e.t || t >= e.until + 0.45) continue;
+    const kIn = easeOut((t - e.t) / 0.28), kOut = 1 - easeInOut((t - e.until) / 0.45);
+    z *= 1 + (e.z - 1) * kIn * (t > e.until ? kOut : 1);
+  }
+  return z;
+}
+
+function drawFrame(ctx, v, c, t, W, H, opt = {}) {
+  const o = c.o, zoom = (o.zoom / 100) * zoomAt(c, t);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  let layout = o.layout;
+  if (layout === 'auto') layout = o.aspect === '16:9' ? 'fit' : (c.faces2 > 0.5 && o.trackMode === 'face' ? 'split' : 'fill');
+  const vw = v.videoWidth || S.vw, vh = v.videoHeight || S.vh;
+  let x = 0.5, y = 0.45;
+  if (o.trackMode === 'face' && c.track) { x = trackAt(c.track, t, 'x'); y = clamp(trackAt(c.track, t, 'y'), 0.3, 0.6); }
+  else if (o.trackMode === 'manual') x = o.manualX;
+  if (layout === 'fit' || (vw / vh) <= (W / H) * 1.02) {
+    blurC.width = 64; blurC.height = Math.round(64 * H / W);
+    const b = blurC.getContext('2d'); b.drawImage(v, 0, 0, blurC.width, blurC.height);
+    ctx.save(); ctx.filter = 'blur(18px) brightness(0.55)'; ctx.drawImage(blurC, -W * 0.1, -H * 0.1, W * 1.2, H * 1.2); ctx.restore();
+    const s = Math.min(W / vw, H / vh) * zoom, dw = vw * s, dh = vh * s;
+    ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+    ctx.drawImage(v, (W - dw) / 2 + (0.5 - x) * (dw - W) * (zoom > 1 ? 0.5 : 0), (H - dh) / 2, dw, dh);
+    ctx.restore();
+  } else if (layout === 'split' && c.split) {
+    const a = trackAt(c.split, t, 'a'), b2 = trackAt(c.split, t, 'b');
+    drawCrop(ctx, v, a, y, 0, 0, W, H / 2, zoom);
+    drawCrop(ctx, v, b2, y, 0, H / 2, W, H / 2, zoom);
+    ctx.fillStyle = o.hi; ctx.fillRect(0, H / 2 - 3, W, 6);
+  } else {
+    drawCrop(ctx, v, x, y, 0, 0, W, H, zoom);
+  }
+  // soft vignette at caption zone for readability
+  if (!opt.noCaptions) {
+    const cy = H * (layout === 'split' ? 0.5 : o.pos / 100);
+    const gr = ctx.createLinearGradient(0, cy - H * 0.16, 0, cy + H * 0.16);
+    gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(0.5, 'rgba(0,0,0,.22)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = gr; ctx.fillRect(0, cy - H * 0.16, W, H * 0.32);
+  }
+  if (o.hook && c.hookText && t - c.start < 3.2) drawHook(ctx, c, t - c.start, W, H);
+  if (!opt.noCaptions) drawCaptions(ctx, c, t, W, H, layout);
+  drawBrand(ctx, c, t, W, H);
+  if (o.prog) {
+    const p = clamp((t - c.start) / (c.end - c.start), 0, 1), bh = Math.max(4, H * 0.007);
+    ctx.fillStyle = 'rgba(255,255,255,.25)'; ctx.fillRect(0, H - bh, W, bh);
+    ctx.fillStyle = o.hi; ctx.fillRect(0, H - bh, W * p, bh);
+  }
+}
+
+function drawHook(ctx, c, dt, W, H) {
+  const k = dt > 2.8 ? 1 - easeInOut((dt - 2.8) / 0.4) : 1;
+  const sc = easeOutBack(dt / 0.35) * (0.9 + 0.1 * k);
+  const size = Math.round(W * 0.062);
+  ctx.save();
+  ctx.globalAlpha = clamp(dt / 0.12, 0, 1) * k;
+  ctx.font = `400 ${size}px "Archivo Black", Poppins, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const txt = c.hookText.toUpperCase();
+  const lines = wrap(ctx, txt, W * 0.78);
+  const lh = size * 1.18, boxH = lines.length * lh + size * 0.9, y0 = H * 0.13;
+  let maxW = 0; lines.forEach((l) => maxW = Math.max(maxW, ctx.measureText(l).width));
+  ctx.translate(W / 2, y0 + boxH / 2); ctx.rotate(-0.025); ctx.scale(sc, sc);
+  ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = size * 0.5; ctx.shadowOffsetY = size * 0.15;
+  ctx.fillStyle = '#ffffff'; roundRect(ctx, -maxW / 2 - size * 0.7, -boxH / 2, maxW + size * 1.4, boxH, size * 0.4); ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.fillStyle = c.o.hi; roundRect(ctx, -maxW / 2 - size * 0.7, boxH / 2 - size * 0.22, maxW + size * 1.4, size * 0.22, size * 0.1); ctx.fill();
+  ctx.fillStyle = '#0b0b0b'; lines.forEach((l, i) => ctx.fillText(l, 0, -boxH / 2 + size * 0.45 + lh * (i + 0.5)));
+  ctx.restore();
+}
+
+function wrap(ctx, text, maxW) {
+  const words = text.split(/\s+/), lines = []; let cur = '';
+  for (const w of words) { const tst = cur ? cur + ' ' + w : w; if (ctx.measureText(tst).width > maxW && cur) { lines.push(cur); cur = w; } else cur = tst; }
+  if (cur) lines.push(cur); return lines;
+}
+function roundRect(ctx, x, y, w, h, r) { r = Math.min(r, h / 2, w / 2); ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+
+/* words for a clip (with edits, filler removal, AI keywords and emojis) grouped into caption lines */
+const norm = (s) => String(s).toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
+function clipWords(c) {
+  const out = [], kw = new Set((c.kw || []).map(norm)), emo = new Map((c.emo || []).map((e) => [norm(e.word), e.emoji]));
+  const usedEmo = new Set(); let lastEmo = -9, nEmo = 0; const maxEmo = Math.max(1, Math.round((c.end - c.start) / 7));
+  for (const w of S.words) {
+    if (w.e <= c.start || w.s >= c.end) continue;
+    let txt = c.edits[w.id] != null ? c.edits[w.id] : w.w;
+    if (c.o.filler && FILLER.test(txt)) continue;
+    if (!txt) continue;
+    const n = norm(txt);
+    const o = { id: w.id, w: txt, s: w.s, e: w.e, kw: c.o.keywords && (kw.has(n) || /^\$?\d[\d,.%]*$/.test(n)) };
+    if (c.o.emojis && emo.has(n) && !usedEmo.has(n) && w.s - lastEmo > 4 && nEmo < maxEmo) { o.emoji = emo.get(n); usedEmo.add(n); lastEmo = w.s; nEmo++; }
+    out.push(o);
+  }
+  return out;
+}
+function groupsFor(c) {
+  const per = TEMPLATES[c.o.tpl].per, words = clipWords(c), groups = [];
+  let g = [];
+  words.forEach((w, i) => {
+    g.push(w);
+    const nx = words[i + 1];
+    if (g.length >= per || (/[.!?,]$/.test(w.w) && g.length >= Math.min(2, per)) || (nx && nx.s - w.e > 0.6)) { groups.push(g); g = []; }
+  });
+  if (g.length) groups.push(g);
+  return groups.map((ws, i) => ({ ws, s: ws[0].s, e: ws[ws.length - 1].e, i }));
+}
+
+function drawCaptions(ctx, c, t, W, H, layout) {
+  const gs = editPlan(c).groups;
+  const gi = gs.findIndex((g, i) => t >= g.s - 0.05 && t < (gs[i + 1]?.s ?? g.e + 0.5) && t < g.e + 0.7);
+  if (gi < 0) return;
+  const cy = H * (layout === 'split' ? 0.5 : c.o.pos / 100);
+  renderGroup(ctx, TEMPLATES[c.o.tpl], c.o, gs[gi], t, W, H, cy);
+}
+
+/* the caption renderer: every template is a mix of these traits */
+function renderGroup(ctx, T, o, g, t, W, H, cy) {
+  const size = Math.round(W * 0.088 * (o.size / 100) * (T.scale || 1));
+  const tilt = T.tilt ? ((g.i % 3) - 1) * 0.035 : 0;
+  ctx.save();
+  ctx.font = T.font.replace('{s}', size);
+  if ('letterSpacing' in ctx) ctx.letterSpacing = T.spacing ? `${size * T.spacing}px` : '0px';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round'; ctx.miterLimit = 2;
+  const cs = o.upper ? (s) => s.toUpperCase() : T.lower ? (s) => s.toLowerCase() : (s) => s;
+  const toks = g.ws.map((w) => ({ ...w, txt: cs(w.w) }));
+  const space = Math.max(ctx.measureText(' ').width, size * 0.28) + size * (T.activeScale || 0) * 1.3, maxW = W * 0.84;
+  const lines = []; let line = [], lw = 0;
+  for (const tk of toks) { tk.mw = ctx.measureText(tk.txt).width; if (lw + tk.mw > maxW && line.length) { lines.push({ toks: line, w: lw - space }); line = []; lw = 0; } line.push(tk); lw += tk.mw + space; }
+  if (line.length) lines.push({ toks: line, w: lw - space });
+  const lh = size * (T.lh || 1.2);
+  // group entrance
+  const ge = (t - g.s) / 0.22;
+  let gScale = 1, gAlpha = 1, gDy = 0;
+  if (T.entry === 'pop') gScale = 0.75 + 0.25 * easeOutBack(ge);
+  if (T.entry === 'slide') { gDy = (1 - easeOut(ge)) * size * 0.6; gAlpha = clamp(ge * 1.4, 0, 1); }
+  if (T.entry === 'fade') gAlpha = clamp(ge * 1.5, 0, 1);
+  ctx.translate(W / 2, cy); ctx.rotate(tilt); ctx.scale(gScale, gScale); ctx.translate(-W / 2, -cy + gDy);
+  ctx.globalAlpha = gAlpha;
+  let y = cy - (lines.length - 1) * lh / 2;
+  if (T.pill) {
+    const bw = Math.max(...lines.map((l) => l.w)) + size * 1.2, bh = lines.length * lh + size * 0.55;
+    ctx.fillStyle = T.pill; roundRect(ctx, (W - bw) / 2, y - lh / 2 - size * 0.28, bw, bh, size * 0.35); ctx.fill();
+  }
+  // emoji above the line, popping in when its word is spoken
+  const em = toks.find((tk) => tk.emoji && t >= tk.s - 0.05);
+  if (em) {
+    const k = easeOutBack((t - em.s + 0.05) / 0.3);
+    ctx.save(); ctx.font = `${size * 1.5}px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`; ctx.textAlign = 'center';
+    ctx.translate(W / 2, y - lh * 0.55 - size * 0.95); ctx.scale(k, k); ctx.rotate(Math.sin((t - em.s) * 6) * 0.08);
+    ctx.fillText(em.emoji, 0, 0); ctx.restore();
+  }
+  let kwIdx = 0;
+  for (const l of lines) {
+    let x = (W - l.w) / 2;
+    for (const tk of l.toks) {
+      const spoken = t >= tk.s - 0.02, active = spoken && t < tk.e + 0.04;
+      const cx = x + tk.mw / 2;
+      if (T.reveal && !spoken) { x += tk.mw + space; continue; }
+      let fill = o.fg, sc = 1, alpha = 1;
+      if (T.dim && !spoken) alpha = 0.45;
+      if (T.activeColor && active) fill = o.hi;
+      if (T.spokenColor && spoken) fill = o.hi;
+      if (tk.kw) fill = T.altKw && kwIdx++ % 2 ? o.hi : o.hi2;
+      if (T.activeScale && active) sc = 1 + T.activeScale * easeOutBack((t - tk.s) / 0.16);
+      if (T.reveal) { const k = easeOutBack((t - tk.s + 0.02) / 0.18); sc *= 0.5 + 0.5 * k; alpha *= clamp((t - tk.s + 0.02) / 0.08, 0, 1); }
+      if (tk.kw && T.kwScale) sc *= 1 + T.kwScale;
+      ctx.save(); ctx.globalAlpha = gAlpha * alpha;
+      ctx.translate(cx, y); ctx.scale(sc, sc);
+      if (T.box && active) {
+        ctx.fillStyle = tk.kw ? o.hi2 : o.hi;
+        ctx.rotate(-0.03);
+        roundRect(ctx, -tk.mw / 2 - size * 0.2, -size * 0.64, tk.mw + size * 0.4, size * 1.22, size * 0.18); ctx.fill();
+        ctx.rotate(0.03); fill = T.boxText || '#000';
+      }
+      if (T.shadow) { ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = size * 0.25; ctx.shadowOffsetY = size * T.shadow; }
+      if (T.stroke) { ctx.lineWidth = size * T.stroke; ctx.strokeStyle = T.strokeColor || '#000'; ctx.strokeText(tk.txt, -tk.mw / 2, 0); ctx.shadowColor = 'transparent'; }
+      if (T.glow && (active || tk.kw)) { ctx.shadowColor = fill === o.fg ? o.hi : fill; ctx.shadowBlur = size * 0.6; ctx.shadowOffsetY = 0; ctx.fillStyle = fill; ctx.fillText(tk.txt, -tk.mw / 2, 0); ctx.fillText(tk.txt, -tk.mw / 2, 0); }
+      ctx.fillStyle = fill; ctx.fillText(tk.txt, -tk.mw / 2, 0);
+      if (T.wipe && spoken) {
+        const p = clamp((t - tk.s) / Math.max(0.12, tk.e - tk.s), 0, 1);
+        ctx.save(); ctx.beginPath(); ctx.rect(-tk.mw / 2 - 4, -size, (tk.mw + 8) * p, size * 2); ctx.clip();
+        ctx.shadowColor = 'transparent'; ctx.fillStyle = tk.kw ? o.hi2 : o.hi; ctx.fillText(tk.txt, -tk.mw / 2, 0); ctx.restore();
+      }
+      if (T.underline && tk.kw && spoken) {
+        const p = easeOut((t - tk.s) / 0.3);
+        ctx.shadowColor = 'transparent'; ctx.strokeStyle = o.hi2; ctx.lineWidth = size * 0.11; ctx.lineCap = 'round';
+        ctx.beginPath(); const x0 = -tk.mw / 2, w = tk.mw * p;
+        for (let i = 0; i <= 12; i++) { const xx = x0 + w * i / 12, yy = size * 0.55 + Math.sin(i * 1.3) * size * 0.06; i ? ctx.lineTo(xx, yy) : ctx.moveTo(xx, yy); }
+        ctx.stroke();
+      }
+      ctx.restore();
+      x += tk.mw + space;
+    }
+    y += lh;
+  }
+  ctx.restore();
+}
+
+/* ---------- sound effects (synthesized, no files): short, clean, mixed under the voice ---------- */
+let audioCtx = null, audioDest = null, sfxBus = null, noiseBuf = null; const A = {};
+function ensureAudio() {
+  if (audioCtx) return;
+  try {
+    audioCtx = new AudioContext();
+    const src = audioCtx.createMediaElementSource(vP);
+    audioDest = audioCtx.createMediaStreamDestination();
+    const master = audioCtx.createGain(); master.connect(audioCtx.destination); master.connect(audioDest);
+    // voice: a dry path and an enhanced path (rumble cut, presence lift, leveling), cross-faded
+    A.dry = audioCtx.createGain(); A.wet = audioCtx.createGain(); A.wet.gain.value = 0;
+    const hp = audioCtx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 85;
+    const mud = audioCtx.createBiquadFilter(); mud.type = 'peaking'; mud.frequency.value = 320; mud.gain.value = -3; mud.Q.value = 1;
+    const pres = audioCtx.createBiquadFilter(); pres.type = 'peaking'; pres.frequency.value = 3200; pres.gain.value = 3.5; pres.Q.value = 0.9;
+    const air = audioCtx.createBiquadFilter(); air.type = 'highshelf'; air.frequency.value = 9000; air.gain.value = 2;
+    const lev = audioCtx.createDynamicsCompressor(); lev.threshold.value = -26; lev.ratio.value = 3.5; lev.attack.value = 0.005; lev.release.value = 0.2;
+    const mk = audioCtx.createGain(); mk.gain.value = 1.6;
+    src.connect(A.dry); A.dry.connect(master);
+    src.connect(hp); hp.connect(mud); mud.connect(pres); pres.connect(air); air.connect(lev); lev.connect(mk); mk.connect(A.wet); A.wet.connect(master);
+    A.music = audioCtx.createGain(); A.music.gain.value = 0; A.music.connect(master);
+    sfxBus = audioCtx.createGain(); sfxBus.gain.value = 0.16;
+    const comp = audioCtx.createDynamicsCompressor(); comp.threshold.value = -18; comp.ratio.value = 4;
+    sfxBus.connect(comp); comp.connect(audioCtx.destination); comp.connect(audioDest);
+    // pink-ish noise (less hiss than white)
+    noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * 0.6, audioCtx.sampleRate);
+    const d = noiseBuf.getChannelData(0); let b0 = 0, b1 = 0, b2 = 0;
+    for (let i = 0; i < d.length; i++) { const w = Math.random() * 2 - 1; b0 = 0.997 * b0 + w * 0.03; b1 = 0.985 * b1 + w * 0.05; b2 = 0.95 * b2 + w * 0.12; d[i] = (b0 + b1 + b2 + w * 0.05) * 0.6; }
+  } catch (e) { console.warn(e); }
+}
+function env(g, now, peak, a, dur) { g.gain.setValueAtTime(0.0001, now); g.gain.exponentialRampToValueAtTime(peak, now + a); g.gain.exponentialRampToValueAtTime(0.0001, now + dur); }
+function playSfx(type, level) {
+  if (!audioCtx || !sfxBus) return;
+  const now = audioCtx.currentTime, out = audioCtx.createGain(); out.gain.value = level === 'punchy' ? 1.6 : 1; out.connect(sfxBus);
+  if (type === 'impact') {            // deep cinematic hit: sub drop + short transient
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = 'sine';
+    o.frequency.setValueAtTime(95, now); o.frequency.exponentialRampToValueAtTime(38, now + 0.45);
+    env(g, now, 1.0, 0.008, 0.6); o.connect(g); g.connect(out); o.start(now); o.stop(now + 0.62);
+    const n = audioCtx.createBufferSource(), f = audioCtx.createBiquadFilter(), gn = audioCtx.createGain(); n.buffer = noiseBuf;
+    f.type = 'lowpass'; f.frequency.value = 1800; env(gn, now, 0.35, 0.003, 0.09); n.connect(f); f.connect(gn); gn.connect(out); n.start(now); n.stop(now + 0.1);
+  } else if (type === 'ding') {       // bright bell for numbers and money lines
+    [[1568, 0.5], [3136, 0.18], [4704, 0.07]].forEach(([fq, v]) => { const o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = 'sine'; o.frequency.value = fq; env(g, now, v, 0.004, 0.9); o.connect(g); g.connect(out); o.start(now); o.stop(now + 0.92); });
+  } else if (type === 'swish') {      // short, tight air swish (not a wind sweep)
+    const n = audioCtx.createBufferSource(), hp = audioCtx.createBiquadFilter(), bp = audioCtx.createBiquadFilter(), g = audioCtx.createGain(); n.buffer = noiseBuf;
+    hp.type = 'highpass'; hp.frequency.value = 900; bp.type = 'bandpass'; bp.Q.value = 0.8;
+    bp.frequency.setValueAtTime(1600, now); bp.frequency.exponentialRampToValueAtTime(5200, now + 0.12); bp.frequency.exponentialRampToValueAtTime(2400, now + 0.2);
+    g.gain.setValueAtTime(0.0001, now); g.gain.exponentialRampToValueAtTime(0.55, now + 0.07); g.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+    n.connect(hp); hp.connect(bp); bp.connect(g); g.connect(out); n.start(now); n.stop(now + 0.22);
+  } else {                            // pop: a quick bubbly blip
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = 'triangle';
+    o.frequency.setValueAtTime(380, now); o.frequency.exponentialRampToValueAtTime(980, now + 0.05);
+    env(g, now, 0.55, 0.005, 0.09); o.connect(g); g.connect(out); o.start(now); o.stop(now + 0.1);
+  }
+}
+let sfxLast = -1;
+function fireSfx(c, t) {
+  if (c.o.sfxLevel === 'off' || !S.playing) { sfxLast = t; return; }
+  if (sfxLast >= 0 && t > sfxLast && t - sfxLast < 0.5) for (const e of editPlan(c).sfx) if (e.t > sfxLast && e.t <= t) playSfx(e.type, c.o.sfxLevel);
+  sfxLast = t;
+}
+/* effect list in the Effects tab: every placed zoom / sound is a block you can switch off */
+function renderFx() {
+  const c = S.current, box = $('eFxList'); if (!c || !box) return;
+  box.innerHTML = '';
+  const p = editPlan(c);
+  if (!p.fx.length) { box.append(el('p', 'note', 'No effects placed.')); return; }
+  for (const e of p.fx) {
+    const row = el('label', 'chk fxrow');
+    const cb = el('input'); cb.type = 'checkbox'; cb.checked = e.on;
+    cb.onchange = () => { const s2 = new Set(c.fxOff || []); cb.checked ? s2.delete(e.key) : s2.add(e.key); c.fxOff = [...s2]; refresh(); };
+    const tm = el('small', '', fmt(e.at)); tm.style.cursor = 'pointer';
+    tm.onclick = async (ev) => { ev.preventDefault(); stopPlay(); await seek(vP, Math.max(c.start, e.t - 0.6)); renderAt(curT()); };
+    row.append(cb, tm, el('span', '', e.label + (e.sfx && c.o.sfxLevel !== 'off' ? ` · ${e.sfx} sound` : '')));
+    box.append(row);
+  }
+}
+/* ---------- editor ---------- */
+const pv = $('pv'), vP = $('vP');
+function previewSize(c) { return outSize(c.o.aspect, 960); }
+function curT() { return S.current ? clamp(vP.currentTime, S.current.start, S.current.end) : 0; }
+
+async function openEditor(c) {
+  stopPlay();
+  S.current = c;
+  $('editor').hidden = false; document.body.style.overflow = 'hidden';
+  $('eTitle').textContent = c.title;
+  $('eOut').hidden = true; $('eExp').hidden = true;
+  syncControls();
+  await seek(vP, c.start + 0.05);
+  renderAt(c.start + 0.05);
+}
+$('eBack').onclick = () => { if (S.exporting) return; stopPlay(); $('editor').hidden = true; document.body.style.overflow = ''; if (S.current) drawThumb(S.current); renderGrid(); };
+
+/* template picker with live mini previews */
+const SAMPLE = [{ w: 'This', s: 0, e: 0.3 }, { w: 'changes', s: 0.3, e: 0.8 }, { w: 'everything', s: 0.8, e: 1.4, kw: true, emoji: '🔥' }];
+function drawTplPreview(cv, key, o) {
+  const T = TEMPLATES[key], W = cv.width = 220, H = cv.height = 150, ctx = cv.getContext('2d');
+  const gr = ctx.createLinearGradient(0, 0, W, H); gr.addColorStop(0, '#24453a'); gr.addColorStop(1, '#0d1b16');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  const per = T.per, ws = SAMPLE.slice(0, Math.max(2, Math.min(3, per)));
+  renderGroup(ctx, T, { ...o, size: 115, upper: T.upper, emojis: true }, { ws, s: 0, e: 1.4, i: 1 }, 0.55, W, H, H * 0.6);
+}
+function syncControls() {
+  const c = S.current, o = c.o;
+  $('eTpls').innerHTML = '';
+  for (const [k, t] of Object.entries(TEMPLATES)) {
+    const b = el('button', k === o.tpl ? 'on' : '');
+    const cv = document.createElement('canvas'); drawTplPreview(cv, k, o);
+    b.append(cv, el('span', '', t.name));
+    b.onclick = () => { o.tpl = k; o.upper = t.upper; if (t.hi) { o.hi = t.hi; o.hi2 = t.hi2; } syncControls(); refresh(); };
+    $('eTpls').append(b);
+  }
+  $('eHi').value = o.hi; $('eHi2').value = o.hi2; $('eFg').value = o.fg; $('ePos').value = o.pos; $('eSize').value = o.size;
+  $('eFill').checked = o.filler; $('eUpper').checked = o.upper; $('eHook').checked = o.hook; $('eHookTxt').value = c.hookText; $('eProg').checked = o.prog;
+  $('eKw').checked = o.keywords; $('eEmo').checked = o.emojis; $('eKwList').value = (c.kw || []).join(', ');
+  $('eCut').checked = o.cutPauses; $('eSfx').value = o.sfxLevel; $('eZoomStyle').value = o.zoomStyle;
+  $('eAspect').value = o.aspect; $('eLayout').value = o.layout; $('eTrack').value = o.trackMode; $('eZoom').value = o.zoom;
+  $('eTrackNote').textContent = trackNote(c);
+  $('eStart').value = c.start.toFixed(1); $('eEnd').value = c.end.toFixed(1);
+  const [W, H] = previewSize(c); pv.width = W; pv.height = H;
+  renderLines(); renderPost(); renderCtx(); updateCutNote(); renderFx(); syncExtra();
+}
+function updateCutNote() {
+  const c = S.current, p = editPlan(c), d = c.end - c.start;
+  $('eCutNote').textContent = c.o.cutPauses ? `${p.cuts.length} pauses cut · ${fmt(d)} → ${fmt(p.kept)}` : `Length ${fmt(d)}`;
+}
+function renderLines() {
+  const c = S.current, box = $('eLines'); box.innerHTML = '';
+  c._plan = null;
+  for (const g of groupsFor(c)) {
+    const row = el('div'); const ts = el('small', '', fmt(g.s - c.start) + '.' + String(Math.floor(((g.s - c.start) % 1) * 10)));
+    ts.onclick = async () => { stopPlay(); await seek(vP, g.s); renderAt(g.s); };
+    const inp = el('input'); inp.value = g.ws.map((w) => w.w).join(' ');
+    inp.setAttribute('aria-label', 'Caption line');
+    inp.onchange = () => {
+      const parts = inp.value.trim().split(/\s+/).filter(Boolean);
+      if (parts.length === g.ws.length) g.ws.forEach((w, i) => c.edits[w.id] = parts[i]);
+      else g.ws.forEach((w, i) => c.edits[w.id] = i === 0 ? parts.join(' ') : '');
+      refresh();
+    };
+    row.append(ts, inp); box.append(row);
+  }
+}
+function renderPost() {
+  const c = S.current;
+  $('ePost').textContent = `${c.title}\n\n${c.caption}\n\n${c.tags.join(' ')}`;
+  $('eWhy').textContent = `Why this clip: ${c.why || '—'}\nScores — ${Object.entries(c.sub).map(([k, v]) => `${k} ${Math.round(v)}`).join(' · ')}`;
+}
+function renderCtx() {
+  const c = S.current, box = $('eCtx'); box.innerHTML = '';
+  for (const s of S.segments) {
+    if (s.e < c.start - 20 || s.s > c.end + 20) continue;
+    const p = el('div', '', `${fmt(s.s)}  ${s.text}`);
+    if (s.e <= c.start || s.s >= c.end) p.style.opacity = '.5';
+    p.style.cursor = 'pointer'; p.title = 'Click to set as start';
+    p.onclick = () => { c.start = s.s; if (c.end - c.start < 3) c.end = Math.min(S.duration, c.start + 30); afterTrim(); };
+    box.append(p);
+  }
+}
+function refresh() { if (S.current) { S.current._plan = null; updateCutNote(); renderFx(); if (!S.playing) renderAt(curT()); } }
+
+const bind = (id, fn, ev = 'input') => $(id).addEventListener(ev, () => { if (!S.current) return; fn(S.current.o, $(id)); refresh(); });
+bind('eHi', (o, e) => o.hi = e.value); bind('eHi2', (o, e) => o.hi2 = e.value); bind('eFg', (o, e) => o.fg = e.value);
+bind('ePos', (o, e) => o.pos = +e.value); bind('eSize', (o, e) => o.size = +e.value);
+bind('eFill', (o, e) => { o.filler = e.checked; renderLines(); }, 'change');
+bind('eUpper', (o, e) => o.upper = e.checked, 'change');
+bind('eHook', (o, e) => o.hook = e.checked, 'change');
+bind('eProg', (o, e) => o.prog = e.checked, 'change');
+bind('eKw', (o, e) => o.keywords = e.checked, 'change');
+bind('eEmo', (o, e) => o.emojis = e.checked, 'change');
+bind('eCut', (o, e) => o.cutPauses = e.checked, 'change');
+bind('eSfx', (o, e) => o.sfxLevel = e.value, 'change');
+bind('eZoomStyle', (o, e) => o.zoomStyle = e.value, 'change');
+$('eKwList').addEventListener('change', () => { if (!S.current) return; S.current.kw = $('eKwList').value.split(',').map((s) => s.trim()).filter(Boolean); refresh(); });
+$('eHookTxt').addEventListener('input', () => { if (S.current) { S.current.hookText = $('eHookTxt').value; refresh(); } });
+bind('eAspect', (o, e) => { o.aspect = e.value; const [W, H] = previewSize(S.current); pv.width = W; pv.height = H; }, 'change');
+bind('eLayout', (o, e) => o.layout = e.value, 'change');
+bind('eTrack', (o, e) => o.trackMode = e.value, 'change');
+bind('eZoom', (o, e) => o.zoom = +e.value);
+
+// brand style: copy this clip's look to every clip, and remember it for next time
+const STYLE_KEYS = ['tpl', 'hi', 'hi2', 'fg', 'pos', 'size', 'filler', 'upper', 'hook', 'prog', 'keywords', 'emojis', 'cutPauses', 'sfxLevel', 'zoomStyle', 'aspect', 'layout', 'logoId', 'logoPos', 'logoSize', 'logoOp', 'cta', 'ctaOn', 'enhance', 'music', 'musicVol'];
+$('eApplyAll').onclick = () => {
+  const src = S.current.o, pick = Object.fromEntries(STYLE_KEYS.map((k) => [k, src[k]]));
+  for (const c of S.clips) { Object.assign(c.o, pick); c._plan = null; }
+  try { localStorage.setItem('clipmint-brand', JSON.stringify(pick)); } catch {}
+  $('eApplyAll').textContent = `Applied to ${S.clips.length} clips · saved as your default`; window.CM?.toast(`Style applied to ${S.clips.length} clips`);
+  setTimeout(() => $('eApplyAll').textContent = 'Apply this style to all clips', 2200);
+  for (const c of S.clips) drawThumb(c);
+};
+
+// manual reframe: drag on the preview
+let dragX = null;
+pv.addEventListener('pointerdown', (e) => { if (S.current?.o.trackMode !== 'manual') return; dragX = e.clientX; pv.setPointerCapture(e.pointerId); });
+pv.addEventListener('pointermove', (e) => {
+  if (dragX == null) return; const o = S.current.o;
+  o.manualX = clamp(o.manualX - (e.clientX - dragX) / pv.clientWidth * 0.5, 0, 1); dragX = e.clientX; refresh();
+});
+pv.addEventListener('pointerup', () => dragX = null);
+
+// trim
+function afterTrim() {
+  const c = S.current;
+  c.start = clamp(+c.start, 0, S.duration - 1); c.end = clamp(+c.end, c.start + 1, S.duration);
+  c.track = null; $('eStart').value = c.start.toFixed(1); $('eEnd').value = c.end.toFixed(1);
+  renderLines(); renderCtx(); refresh();
+  clearTimeout(afterTrim.t); afterTrim.t = setTimeout(async () => { await trackClip(c, await getFD()); $('eTrackNote').textContent = trackNote(c); refresh(); }, 600);
+}
+$('eStart').onchange = () => { S.current.start = +$('eStart').value; afterTrim(); };
+$('eEnd').onchange = () => { S.current.end = +$('eEnd').value; afterTrim(); };
+$('eS1').onclick = () => { S.current.start -= 1; afterTrim(); }; $('eS2').onclick = () => { S.current.start += 1; afterTrim(); };
+$('eE1').onclick = () => { S.current.end -= 1; afterTrim(); }; $('eE2').onclick = () => { S.current.end += 1; afterTrim(); };
+
+// tabs
+document.querySelectorAll('.tabs button').forEach((b) => b.onclick = () => {
+  document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
+  document.querySelectorAll('.pane').forEach((p) => p.hidden = p.dataset.pane !== b.dataset.tab);
+});
+
+$('eCopy').onclick = async () => { try { await navigator.clipboard.writeText($('ePost').textContent); $('eCopy').textContent = 'Copied'; window.CM?.toast('Copied to clipboard'); setTimeout(() => $('eCopy').textContent = 'Copy title, caption and hashtags', 1500); } catch {} };
+
+/* playback (skips cut pauses live) */
+function renderAt(t) {
+  const c = S.current; if (!c) return;
+  drawFrame(pv.getContext('2d'), vP, c, t, pv.width, pv.height);
+  const d = c.end - c.start;
+  $('eSeek').value = Math.round(clamp((t - c.start) / d, 0, 1) * 1000);
+  $('eTime').textContent = `${fmt(t - c.start)} / ${fmt(d)}`;
+}
+let raf = 0;
+function loop() {
+  const c = S.current; if (!S.playing || !c || S.exporting) return;
+  let t = vP.currentTime;
+  if (t >= c.end) { vP.currentTime = c.start; sfxLast = -1; }
+  const cut = cutAt(c, t);
+  if (cut && !vP.seeking) { vP.currentTime = cut[1]; t = cut[1]; sfxLast = t; }
+  fireSfx(c, t); musicTick(c, t);
+  renderAt(t);
+  raf = requestAnimationFrame(loop);
+}
+async function startPlay() {
+  const c = S.current; if (!c) return;
+  ensureAudio(); try { await audioCtx?.resume(); } catch {}
+  if (vP.currentTime < c.start || vP.currentTime >= c.end - 0.05) await seek(vP, c.start);
+  S.playing = true; sfxLast = vP.currentTime; $('ePlay').textContent = '❚❚'; audioSetup(c); musicStart(c, vP.currentTime);
+  try { await vP.play(); } catch (e) { console.warn(e); }
+  loop();
+}
+function stopPlay() { S.playing = false; cancelAnimationFrame(raf); vP.pause(); $('ePlay').textContent = '▶'; musicStop(); }
+$('ePlay').onclick = () => S.playing ? stopPlay() : startPlay();
+$('eSeek').oninput = async () => {
+  const c = S.current; if (!c) return;
+  const t = c.start + ($('eSeek').value / 1000) * (c.end - c.start);
+  sfxLast = -1; await seek(vP, t); if (!S.playing) renderAt(t);
+};
+document.addEventListener('keydown', (e) => {
+  if ($('editor').hidden || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+  if (e.key === ' ') { e.preventDefault(); $('ePlay').click(); }
+});
+
+/* ---------- export: records the edit, pausing the recorder across every jump cut ---------- */
+let lastBlob = null, lastName = '';
+const nextFrame = () => new Promise((r) => vP.requestVideoFrameCallback ? vP.requestVideoFrameCallback(() => r()) : requestAnimationFrame(() => r()));
+async function exportClip(batch) {
+  const c = S.current; if (!c || S.exporting) return null;
+  stopPlay();
+  if (!window.MediaRecorder || !pv.captureStream) { alertBox('Export needs a recent Chrome, Edge or Safari.'); return; }
+  S.exporting = true;
+  $('eExport').disabled = true; $('eBack').disabled = true;
+  $('eExp').hidden = false; $('eOut').hidden = true;
+  const rc = document.createElement('canvas');
+  [rc.width, rc.height] = c.o.aspect === '9:16' ? [1080, 1920] : c.o.aspect === '1:1' ? [1080, 1080] : [1920, 1080];
+  const rctx = rc.getContext('2d');
+  ensureAudio(); try { await audioCtx?.resume(); } catch {}
+  const stream = rc.captureStream(30);
+  audioDest?.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+  const types = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+  const mime = types.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12_000_000, audioBitsPerSecond: 192_000 });
+  const chunks = []; rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+  const stopped = new Promise((r) => rec.onstop = r);
+  const plan = editPlan(c);
+  await seek(vP, c.start);
+  drawFrame(rctx, vP, c, c.start, rc.width, rc.height);
+  rec.start(500);
+  S.playing = true; sfxLast = c.start; audioSetup(c); musicStart(c, c.start);
+  try { await vP.play(); } catch (e) { console.warn(e); }
+  let recorded = 0, lastT = c.start;
+  while (true) {
+    await Promise.race([nextFrame(), wait(120)]);
+    let t = vP.currentTime;
+    if (t >= c.end || vP.ended) break;
+    const cut = cutAt(c, t);
+    if (cut) {
+      vP.pause(); rec.pause();
+      await seek(vP, Math.min(cut[1], c.end));
+      t = vP.currentTime; sfxLast = t; lastT = t;
+      if (t >= c.end) break;
+      drawFrame(rctx, vP, c, t, rc.width, rc.height);
+      rec.resume(); try { await vP.play(); } catch {}
+      continue;
+    }
+    recorded += Math.max(0, t - lastT); lastT = t;
+    fireSfx(c, t); musicTick(c, t);
+    drawFrame(rctx, vP, c, t, rc.width, rc.height);
+    pv.getContext('2d').drawImage(rc, 0, 0, pv.width, pv.height);
+    const p = clamp(recorded / plan.kept, 0, 1);
+    $('eExpBar').style.width = (p * 100) + '%';
+    $('eExpTxt').textContent = `Rendering ${rc.width}×${rc.height} · ${Math.round(p * 100)}% — plays in real time, keep this tab visible`;
+  }
+  vP.pause(); S.playing = false; musicStop();
+  rec.stop(); await stopped;
+  const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+  lastBlob = new Blob(chunks, { type: mime.split(';')[0] || 'video/webm' });
+  lastName = (c.title.replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'clip') + '.' + ext;
+  $('eExpBar').style.width = '100%';
+  $('eExpTxt').textContent = `Done · ${fmt(plan.kept)} · ${(lastBlob.size / 1048576).toFixed(1)} MB ${ext.toUpperCase()}`;
+  const ov = $('eOutV'); if (ov.src) URL.revokeObjectURL(ov.src); ov.src = URL.createObjectURL(lastBlob);
+  $('eOut').hidden = false; $('eSaveNote').textContent = downloads ? '' : 'Saving is not available in this view — right-click the video above and choose "Save video as".';
+  $('eSave').hidden = !downloads;
+  S.exporting = false; $('eExport').disabled = false; $('eBack').disabled = false;
+  if (!batch) window.CM?.toast(`Export ready · ${ext.toUpperCase()}`);
+  if (!batch) { const r = $('eExport').getBoundingClientRect(); window.CM?.sparks(r.left + r.width / 2, r.top + r.height / 2, 16, 60); }
+  renderAt(c.start);
+  return { blob: lastBlob, name: lastName };
+}
+$('eExport').onclick = () => exportClip();
+$('eSave').onclick = async () => {
+  if (!lastBlob || !downloads) return;
+  try { await downloads.save({ filename: lastName, data: lastBlob }); $('eSaveNote').textContent = 'Saved.'; window.CM?.toast('Saved to your device'); }
+  catch (e) { $('eSaveNote').textContent = e?.code === 'declined' ? 'Save cancelled.' : 'Could not save: ' + (e?.message || e?.code || e); }
+};
+
+// captions file (SRT, saved as .txt since that is what the save dialog accepts)
+$('eSrt').onclick = async () => {
+  const c = S.current;
+  const ts = (s) => { s = Math.max(0, s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = Math.floor(s % 60), ms = Math.floor((s % 1) * 1000); return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')},${String(ms).padStart(3, '0')}`; };
+  const srt = groupsFor(c).map((g, i) => `${i + 1}\n${ts(g.s - c.start)} --> ${ts(g.e - c.start)}\n${g.ws.map((w) => w.w).join(' ')}\n`).join('\n');
+  try { await navigator.clipboard.writeText(srt); } catch {}
+  if (downloads) { try { await downloads.save({ filename: (lastName.replace(/\.\w+$/, '') || 'captions') + '.srt.txt', data: srt }); } catch {} }
+  $('eSrt').textContent = 'SRT copied'; window.CM?.toast('Captions copied as SRT'); setTimeout(() => $('eSrt').textContent = 'Captions file', 1600);
+};
+
+function alertBox(msg) { $('eExp').hidden = false; $('eExpTxt').textContent = msg; }
+
+addEventListener('claude:export', (e) => e.detail.setRows?.('#grid', S.clips.map((c) => ({ Title: c.title, Start: fmt(c.start), End: fmt(c.end), Virality: c.score, Why: c.why }))));
+
+['400 40px "Luckiest Guy"', '900 40px Montserrat', '800 40px Montserrat', '400 40px Anton', '400 40px Bangers', '400 40px "Archivo Black"', '800 40px Poppins', '700 40px Poppins', '400 40px "Bebas Neue"', '400 40px "Permanent Marker"'].forEach((f) => document.fonts?.load(f).catch(() => {}));
+
+/* =====================================================================
+   Pro features: beyond OpusClip
+   ===================================================================== */
+const toast = (m, k) => window.CM?.toast(m, k);
+
+/* ---------- transcript cache (IndexedDB): reopen the same video instantly ---------- */
+function cacheKey(f) { return `${f.name}|${f.size}|${f.lastModified}`; }
+function idb() {
+  return new Promise((res) => {
+    try { const r = indexedDB.open('clipmint', 1); r.onupgradeneeded = () => r.result.createObjectStore('t'); r.onsuccess = () => res(r.result); r.onerror = () => res(null); }
+    catch { res(null); }
+  });
+}
+async function cacheGet(k) {
+  const db = await idb(); if (!db) return null;
+  return new Promise((res) => { try { const q = db.transaction('t').objectStore('t').get(k); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); } catch { res(null); } });
+}
+async function cachePut(k, v) { const db = await idb(); if (!db) return; try { db.transaction('t', 'readwrite').objectStore('t').put(v, k); } catch {} }
+
+/* ---------- audio: voice enhance + background music with auto-ducking ---------- */
+let musicSrc = null;
+function audioSetup(c) {
+  if (!audioCtx || !A.dry) return;
+  const now = audioCtx.currentTime;
+  A.dry.gain.setTargetAtTime(c.o.enhance ? 0 : 1, now, 0.02);
+  A.wet.gain.setTargetAtTime(c.o.enhance ? 1 : 0, now, 0.02);
+}
+function musicStart(c, t) {
+  musicStop();
+  if (!audioCtx || !S.musicBuf || !c.o.music) return;
+  musicSrc = audioCtx.createBufferSource(); musicSrc.buffer = S.musicBuf; musicSrc.loop = true;
+  musicSrc.connect(A.music);
+  musicSrc.start(0, Math.max(0, t - c.start) % S.musicBuf.duration);
+  A.music.gain.setValueAtTime(0, audioCtx.currentTime);
+}
+function musicStop() { try { musicSrc?.stop(); } catch {} musicSrc = null; if (A.music && audioCtx) A.music.gain.setTargetAtTime(0, audioCtx.currentTime, 0.05); }
+function musicTick(c, t) {
+  if (!musicSrc || !A.music) return;
+  const talking = S.words.some((w) => t >= w.s - 0.15 && t <= w.e + 0.2);
+  const vol = c.o.musicVol / 100, target = talking ? vol * 0.32 : vol;
+  const fade = Math.min(1, (t - c.start) / 0.6) * Math.min(1, Math.max(0, (c.end - t) / 0.8));
+  A.music.gain.setTargetAtTime(target * fade, audioCtx.currentTime, talking ? 0.06 : 0.25);
+}
+$('eMusicBtn').onclick = () => $('eMusicFile').click();
+$('eMusicFile').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  ensureAudio();
+  try {
+    S.musicBuf = await audioCtx.decodeAudioData(await f.arrayBuffer());
+    S.musicName = f.name;
+    if (S.current) { S.current.o.music = true; syncExtra(); }
+    toast(`Music added · ${f.name}`);
+  } catch { toast('Could not read that audio file', 'err'); }
+};
+
+/* ---------- brand kit: logo watermark, end-card CTA, saved brand profiles ---------- */
+S.logos = {};
+function loadLogos() {
+  try {
+    const m = JSON.parse(localStorage.getItem('clipmint-logos') || '{}');
+    for (const [id, url] of Object.entries(m)) { const im = new Image(); im.src = url; S.logos[id] = im; }
+  } catch {}
+}
+loadLogos();
+function saveLogos() {
+  try { localStorage.setItem('clipmint-logos', JSON.stringify(Object.fromEntries(Object.entries(S.logos).map(([k, im]) => [k, im.src])))); } catch { toast('Logo too large to remember — it will work for this session', 'err'); }
+}
+$('eLogoBtn').onclick = () => $('eLogoFile').click();
+$('eLogoFile').onchange = (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const im = new Image();
+  im.onload = () => {
+    const k = Math.min(1, 320 / Math.max(im.width, im.height)), cv = document.createElement('canvas');
+    cv.width = Math.round(im.width * k); cv.height = Math.round(im.height * k);
+    cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
+    const id = 'L' + Date.now().toString(36), out = new Image(); out.src = cv.toDataURL('image/png');
+    S.logos[id] = out; saveLogos();
+    if (S.current) { S.current.o.logoId = id; syncExtra(); out.onload = () => refresh(); }
+    toast('Logo added');
+  };
+  im.src = URL.createObjectURL(f);
+};
+function drawBrand(ctx, c, t, W, H) {
+  const o = c.o;
+  const im = o.logoId && S.logos[o.logoId];
+  if (im && im.complete && im.naturalWidth) {
+    const w = W * o.logoSize / 100, h = w * im.naturalHeight / im.naturalWidth, m = W * 0.045;
+    const x = o.logoPos.includes('l') ? m : W - w - m, y = o.logoPos.includes('t') ? m : H - h - m - H * 0.02;
+    ctx.save(); ctx.globalAlpha = o.logoOp / 100; ctx.drawImage(im, x, y, w, h); ctx.restore();
+  }
+  if (o.ctaOn && o.cta) {
+    const left = c.end - t; if (left > 2.4) return;
+    const k = easeOutBack((2.4 - left) / 0.4), size = Math.round(W * 0.05);
+    ctx.save();
+    ctx.font = `800 ${size}px Poppins, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const tw = ctx.measureText(o.cta).width, bw = tw + size * 1.6, bh = size * 2;
+    ctx.translate(W / 2, H * 0.86 + (1 - k) * H * 0.08); ctx.globalAlpha = clamp((2.4 - left) / 0.25, 0, 1);
+    ctx.fillStyle = o.hi; roundRect(ctx, -bw / 2, -bh / 2, bw, bh, bh / 2); ctx.fill();
+    ctx.fillStyle = '#0b0b0b'; ctx.fillText(o.cta, 0, 2);
+    ctx.restore();
+  }
+}
+// saved brand profiles (unlimited)
+function brands() { try { return JSON.parse(localStorage.getItem('clipmint-brands') || '[]'); } catch { return []; } }
+function renderBrands() {
+  const sel = $('eBrand'), list = brands();
+  sel.innerHTML = '<option value="">Choose a saved brand…</option>' + list.map((b, i) => `<option value="${i}">${b.name.replace(/[<>&"]/g, '')}</option>`).join('');
+}
+$('eBrand').addEventListener('change', () => {
+  const b = brands()[+$('eBrand').value]; if (!b || !S.current) return;
+  Object.assign(S.current.o, b.style); syncControls(); refresh(); toast(`Brand “${b.name}” applied`);
+});
+$('eBrandSave').onclick = () => {
+  if (!S.current) return;
+  const name = $('eBrandName').value.trim() || `Brand ${brands().length + 1}`;
+  const style = Object.fromEntries(STYLE_KEYS.map((k) => [k, S.current.o[k]]));
+  const list = brands().filter((b) => b.name !== name); list.push({ name, style });
+  try { localStorage.setItem('clipmint-brands', JSON.stringify(list)); toast(`Saved brand “${name}”`); } catch { toast('Could not save brand here', 'err'); }
+  $('eBrandName').value = ''; renderBrands();
+};
+
+/* ---------- extra editor controls ---------- */
+function syncExtra() {
+  const c = S.current; if (!c) return; const o = c.o;
+  $('eEnh').checked = o.enhance; $('eMusic').checked = o.music; $('eMusicVol').value = o.musicVol;
+  $('eMusicName').textContent = S.musicBuf ? (S.musicName || 'Music loaded') : 'No track loaded';
+  $('eLogoPos').value = o.logoPos; $('eLogoSize').value = o.logoSize; $('eLogoOp').value = o.logoOp;
+  $('eLogoName').textContent = o.logoId && S.logos[o.logoId] ? 'Logo on' : 'No logo';
+  $('eCtaOn').checked = o.ctaOn; $('eCta').value = o.cta;
+  renderBrands(); renderCoach();
+}
+bind('eEnh', (o, e) => { o.enhance = e.checked; S.current && audioSetup(S.current); }, 'change');
+bind('eMusic', (o, e) => { o.music = e.checked; if (!S.musicBuf && e.checked) { e.checked = o.music = false; $('eMusicFile').click(); } }, 'change');
+bind('eMusicVol', (o, e) => o.musicVol = +e.value);
+bind('eLogoPos', (o, e) => o.logoPos = e.value, 'change');
+bind('eLogoSize', (o, e) => o.logoSize = +e.value);
+bind('eLogoOp', (o, e) => o.logoOp = +e.value);
+bind('eCtaOn', (o, e) => o.ctaOn = e.checked, 'change');
+$('eCta').addEventListener('input', () => { if (S.current) { S.current.o.cta = $('eCta').value; refresh(); } });
+$('eLogoOff').onclick = () => { if (S.current) { S.current.o.logoId = ''; syncExtra(); refresh(); } };
+
+/* ---------- AI coach: improvement tips, hook A/B variants, smarter trim, platform copy ---------- */
+function clipText(c) { return S.segments.filter((s) => s.e > c.start - 8 && s.s < c.end + 8).map((s) => `[${s.s.toFixed(1)}-${s.e.toFixed(1)}] ${s.text}`).join('\n'); }
+function renderCoach() {
+  const c = S.current, box = $('eCoachOut'); if (!c || !box) return;
+  box.innerHTML = '';
+  const a = c.coach; if (!a) return;
+  const sec = (t) => box.append(el('p', 'sec', t));
+  if (a.tips?.length) { sec('How to make it stronger'); const ul = el('ul', 'tips'); a.tips.forEach((t) => ul.append(el('li', '', t))); box.append(ul); }
+  if (a.hooks?.length) {
+    sec('Hook title variants — tap to use');
+    const row = el('div', 'chips'); a.hooks.forEach((h) => { const b = el('button', 'chip', h); b.onclick = () => { c.hookText = h; $('eHookTxt').value = h; refresh(); toast('Hook updated'); }; row.append(b); }); box.append(row);
+  }
+  if (a.start != null && a.end != null && (Math.abs(a.start - c.start) > 0.3 || Math.abs(a.end - c.end) > 0.3)) {
+    sec('Suggested trim');
+    const b = el('button', '', `Use ${fmt(a.start)}–${fmt(a.end)} (${Math.round(a.end - a.start)}s)`);
+    b.onclick = () => { c.start = a.start; c.end = a.end; afterTrim(); toast('Trim applied'); }; box.append(b);
+    if (a.trimWhy) box.append(el('p', 'note', a.trimWhy));
+  }
+  if (a.platforms) {
+    sec('Ready-to-post copy');
+    for (const [k, v] of Object.entries(a.platforms)) {
+      if (!v) continue;
+      const card = el('div', 'pcopy'); const head = el('div', 'phead'); head.append(el('b', '', k));
+      const cp = el('button', 'mini', 'Copy'); cp.onclick = async () => { try { await navigator.clipboard.writeText(v); toast(`${k} copy copied`); } catch {} };
+      head.append(cp); card.append(head, el('p', '', v)); box.append(card);
+    }
+  }
+}
+$('eCoach').onclick = async () => {
+  const c = S.current; if (!c) return;
+  if (!sampleFn) { toast('AI coach needs Claude — not available in this view', 'err'); return; }
+  const btn = $('eCoach'); btn.disabled = true; btn.classList.add('loading'); btn.querySelector('span').textContent = 'Reviewing your clip…';
+  const prompt = `You are a senior short-form video editor reviewing one clip before it is posted to TikTok, Reels and Shorts.
+Clip currently runs ${c.start.toFixed(1)}s to ${c.end.toFixed(1)}s. Current hook title: "${c.hookText}". Virality ${c.score}/99 (hook ${Math.round(c.sub.Hook)}, flow ${Math.round(c.sub.Flow)}, value ${Math.round(c.sub.Value)}, trend ${Math.round(c.sub.Trend)}).
+Transcript around the clip (timestamps in seconds):
+${clipText(c)}
+
+Return ONLY JSON:
+{"tips":["3-5 specific, actionable edits for THIS clip, each under 18 words"],
+ "hooks":["3 alternative on-screen hook titles, max 8 words each, different angles: curiosity, bold claim, payoff-first"],
+ "start":<best start second from the transcript — must begin on the strongest line>, "end":<best end second — on a payoff>, "trim_why":"one sentence",
+ "platforms":{"TikTok":"caption + 3-5 hashtags","Instagram Reels":"caption + hashtags","YouTube Shorts":"title under 70 chars + 1 line description","LinkedIn":"2-4 professional sentences, no hashtag spam","X":"one punchy post under 260 chars"}}`;
+  try {
+    const v = await sampleFn.json(prompt, { modelTier: 'default' });
+    const st = +v.start, en = +v.end;
+    c.coach = { tips: (v.tips || []).map(String).slice(0, 6), hooks: (v.hooks || []).map(String).slice(0, 4), platforms: v.platforms || null, trimWhy: String(v.trim_why || '') };
+    if (isFinite(st) && isFinite(en) && en - st > 5) { const [a, b] = snap(st, en); c.coach.start = a; c.coach.end = b; }
+    renderCoach(); toast('AI review ready');
+  } catch (e) { toast(e?.code === 'rate_limited' ? 'Claude is busy — try again in a moment' : 'AI review failed', 'err'); }
+  btn.disabled = false; btn.classList.remove('loading'); btn.querySelector('span').textContent = 'Review this clip with AI';
+};
+
+/* ---------- caption translation (Claude) ---------- */
+$('eTranslate').onclick = async () => {
+  const c = S.current; if (!c) return;
+  const lang = $('eLangT').value;
+  if (lang === 'original') { c.edits = {}; renderLines(); refresh(); toast('Original captions restored'); return; }
+  if (!sampleFn) { toast('Translation needs Claude — not available in this view', 'err'); return; }
+  const groups = groupsFor(c), lines = groups.map((g) => g.ws.map((w) => w.w).join(' '));
+  const b = $('eTranslate'); b.disabled = true; b.textContent = 'Translating…';
+  try {
+    const v = await sampleFn.json(`Translate each caption line of a short video into ${lang}. Keep it natural and short, same meaning, same number of lines, no added punctuation-only lines. Return ONLY JSON {"lines":[...]} with exactly ${lines.length} strings.\n\n${JSON.stringify(lines)}`, { modelTier: 'quick' });
+    const out = v?.lines;
+    if (!Array.isArray(out) || out.length !== lines.length) throw new Error('mismatch');
+    groups.forEach((g, i) => { const parts = String(out[i]).trim().split(/\s+/); if (parts.length === g.ws.length) g.ws.forEach((w, j) => c.edits[w.id] = parts[j]); else g.ws.forEach((w, j) => c.edits[w.id] = j === 0 ? String(out[i]).trim() : ''); });
+    c.o.keywords = false; renderLines(); refresh(); syncControls(); toast(`Captions translated to ${lang}`);
+  } catch { toast('Translation failed — try again', 'err'); }
+  b.disabled = false; b.textContent = 'Translate';
+};
+
+/* ---------- cover image (thumbnail) export ---------- */
+$('eCover').onclick = async () => {
+  const c = S.current; if (!c) return;
+  stopPlay();
+  const cv = document.createElement('canvas');
+  [cv.width, cv.height] = c.o.aspect === '9:16' ? [1080, 1920] : c.o.aspect === '1:1' ? [1080, 1080] : [1920, 1080];
+  const t = c.start + 1.4; await seek(vP, t);
+  const saveHook = c.o.hook; c.o.hook = true;
+  const ctx = cv.getContext('2d');
+  drawFrame(ctx, vP, c, c.start + 1.0, cv.width, cv.height, { noCaptions: true });
+  c.o.hook = saveHook;
+  const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+  const name = (c.title.replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '-').slice(0, 50) || 'clip') + '-cover.png';
+  if (downloads) { try { await downloads.save({ filename: name, data: blob }); toast('Cover saved'); } catch (e) { if (e?.code !== 'declined') toast('Could not save cover', 'err'); } }
+  else { const ov = $('eOutV'); $('eOut').hidden = false; toast('Saving is not available in this view', 'err'); }
+  renderAt(curT());
+};
+
+/* ---------- transcript studio: search the whole video and cut your own clips ---------- */
+function openTranscript() {
+  const d = $('tDrawer'); d.hidden = false; requestAnimationFrame(() => d.classList.add('show'));
+  const box = $('tBody'); box.innerHTML = '';
+  for (const sg of S.segments) {
+    const p = el('p', 'tseg'); const ts = el('small', '', fmt(sg.s)); p.append(ts);
+    for (const w of S.words.filter((x) => x.si === S.segments.indexOf(sg))) { const sp = el('span', 'tw', w.w + ' '); sp.dataset.id = w.id; p.append(sp); }
+    box.append(p);
+  }
+  markClips(); $('tSearch').focus();
+}
+function markClips() {
+  const ids = new Set(); for (const c of S.clips) for (const w of S.words) if (w.s >= c.start && w.e <= c.end) ids.add(w.id);
+  document.querySelectorAll('#tBody .tw').forEach((s) => s.classList.toggle('inclip', ids.has(+s.dataset.id)));
+}
+function closeTranscript() { const d = $('tDrawer'); d.classList.remove('show'); setTimeout(() => d.hidden = true, 350); }
+$('tOpen').onclick = openTranscript; $('tClose').onclick = closeTranscript;
+$('tSearch').addEventListener('input', () => {
+  const q = $('tSearch').value.trim().toLowerCase(); let first = null, n = 0;
+  document.querySelectorAll('#tBody .tw').forEach((s) => { const hit = q.length > 1 && s.textContent.toLowerCase().includes(q); s.classList.toggle('hit', hit); if (hit) { n++; first = first || s; } });
+  $('tCount').textContent = q.length > 1 ? `${n} match${n === 1 ? '' : 'es'}` : '';
+  first?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+});
+document.addEventListener('selectionchange', () => {
+  const sel = getSelection(); const box = $('tBody'); if (!box || $('tDrawer').hidden) return;
+  const ids = [...box.querySelectorAll('.tw')].filter((s) => sel.containsNode(s, true)).map((s) => +s.dataset.id);
+  S.tSel = ids.length ? [Math.min(...ids), Math.max(...ids)] : null;
+  if (S.tSel) { const a = S.words[S.tSel[0]], b = S.words[S.tSel[1]]; $('tMake').disabled = b.e - a.s < 3; $('tMake').querySelector('span').textContent = `Create clip · ${fmt(b.e - a.s)}`; }
+  else { $('tMake').disabled = true; $('tMake').querySelector('span').textContent = 'Select text to create a clip'; }
+});
+$('tMake').onclick = async () => {
+  if (!S.tSel) return;
+  const a = S.words[S.tSel[0]], b = S.words[S.tSel[1]];
+  const text = S.words.slice(S.tSel[0], S.tSel[1] + 1).map((w) => w.w).join(' ');
+  const first = text.split(/\s+/).slice(0, 7).join(' ').replace(/[,.;:]$/, '');
+  const hook = clamp(50 + (first.match(HOOK_WORDS) || []).length * 12, 0, 99);
+  const base = { start: Math.max(0, a.s - 0.05), end: Math.min(S.duration, b.e + 0.25), title: first, hookText: first, score: Math.round(hook * 0.35 + 65 * 0.65),
+    sub: { Hook: hook, Flow: 70, Value: 65, Trend: 60 }, why: 'Your pick from the transcript.', caption: text.slice(0, 180), tags: ['#shorts'] };
+  const c = finishClip(base, S.clips.length + Date.now() % 1000); c.id = 'm' + Date.now();
+  S.clips.unshift(c);
+  closeTranscript(); renderGrid(); getSelection().removeAllRanges();
+  await drawThumb(c); trackClip(c, await getFD()).then(() => { drawThumb(c); renderGrid(); });
+  toast('Clip created from your selection'); openEditor(c);
+};
+
+/* ---------- find & replace across the whole transcript (brand vocabulary) ---------- */
+$('frOpen').onclick = () => { const p = $('frPanel'); p.hidden = !p.hidden; if (!p.hidden) $('frFind').focus(); };
+$('frGo').onclick = () => {
+  const f = $('frFind').value.trim(), r = $('frRep').value.trim(); if (!f) return;
+  const fw = f.toLowerCase().split(/\s+/), rw = r.split(/\s+/).filter(Boolean); let n = 0;
+  for (let i = 0; i + fw.length <= S.words.length; i++) {
+    const ok = fw.every((x, j) => norm(S.words[i + j].w) === norm(x)); if (!ok) continue;
+    const trail = (S.words[i + fw.length - 1].w.match(/[.,!?;:]+$/) || [''])[0];
+    fw.forEach((_, j) => S.words[i + j].w = j === 0 ? (rw.join(' ') + (fw.length === 1 ? trail : '')) : (j === fw.length - 1 ? trail : ''));
+    n++;
+  }
+  for (const sg of S.segments) sg.text = S.words.filter((w) => w.si === S.segments.indexOf(sg)).map((w) => w.w).filter(Boolean).join(' ');
+  S.clips.forEach((c) => { c._plan = null; drawThumb(c); });
+  toast(n ? `Replaced ${n} time${n === 1 ? '' : 's'} in every clip` : 'No matches found', n ? 'ok' : 'err');
+  if (n) { $('frFind').value = ''; $('frRep').value = ''; $('frPanel').hidden = true; }
+};
+
+/* ---------- export all clips ---------- */
+$('batchGo').onclick = async () => {
+  if (S.exporting || !S.clips.length) return;
+  const list = [...S.clips].sort((a, b) => b.score - a.score), out = [];
+  const m = $('batch'); m.hidden = false; $('batchList').innerHTML = ''; $('batchTitle').textContent = `Exporting ${list.length} clips`;
+  const rows = list.map((c) => { const r = el('div', 'brow'); r.append(el('span', '', c.title), el('em', '', 'queued')); $('batchList').append(r); return r; });
+  for (let i = 0; i < list.length; i++) {
+    rows[i].querySelector('em').textContent = 'rendering…'; rows[i].classList.add('on');
+    await openEditor(list[i]);
+    const res = await exportClip(true);
+    rows[i].classList.remove('on');
+    if (!res) { rows[i].querySelector('em').textContent = 'failed'; continue; }
+    out.push(res);
+    const em = rows[i].querySelector('em'); em.textContent = '';
+    if (downloads) { const b = el('button', 'mini', 'Save'); b.onclick = async () => { try { await downloads.save({ filename: res.name, data: res.blob }); b.textContent = 'Saved'; b.disabled = true; } catch {} }; em.append(b); }
+    else em.textContent = 'ready';
+  }
+  $('editor').hidden = true; document.body.style.overflow = '';
+  $('batchTitle').textContent = `${out.length} clips ready`; toast(`${out.length} clips rendered`);
+  renderGrid();
+};
+$('batchClose').onclick = () => $('batch').hidden = true;
+
+/* ---------- keyboard shortcuts ---------- */
+document.addEventListener('keydown', (e) => {
+  if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || e.metaKey || e.ctrlKey) return;
+  if (e.key === '?') { $('keys').hidden = !$('keys').hidden; return; }
+  if (e.key === 'Escape') { $('keys').hidden = true; if (!$('tDrawer').hidden) closeTranscript(); return; }
+  if ($('editor').hidden || !S.current) return;
+  const c = S.current;
+  const jump = async (d) => { const t = clamp(vP.currentTime + d, c.start, c.end - 0.05); await seek(vP, t); if (!S.playing) renderAt(t); };
+  if (e.key === 'j' || e.key === 'J') jump(-2);
+  else if (e.key === 'l' || e.key === 'L') jump(2);
+  else if (e.key === 'k' || e.key === 'K') stopPlay();
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); jump(-1 / 30); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); jump(1 / 30); }
+  else if (e.key === 'e' || e.key === 'E') exportClip();
+  else if (e.key === 'i' || e.key === 'I') { c.start = curT(); afterTrim(); toast('Start set'); }
+  else if (e.key === 'o' || e.key === 'O') { c.end = Math.max(c.start + 1, curT()); afterTrim(); toast('End set'); }
+});
+$('keysClose').onclick = () => $('keys').hidden = true;
+$('keysOpen').onclick = () => $('keys').hidden = false;
+
+
+/* ---------- main navigation tabs ---------- */
+const EMPTY = {
+  clips: ['Your clips, ranked', 'Every clip the AI finds shows up here with a virality score, so you post the best ones first.', ['Score out of 99 with hook, flow, value and trend', 'Animated preview of each clip', 'Sort by score or by timeline', 'Edit or export any clip in one click'],
+    '<svg viewBox="0 0 300 200"><g fill="#1c2421"><rect x="10" y="20" width="84" height="150" rx="10"/><rect x="108" y="20" width="84" height="150" rx="10"/><rect x="206" y="20" width="84" height="150" rx="10"/></g><g fill="none" stroke-width="4" stroke-linecap="round"><circle cx="34" cy="148" r="12" stroke="#12b76a" stroke-dasharray="66 80"/><circle cx="132" cy="148" r="12" stroke="#7fd858" stroke-dasharray="58 80"/><circle cx="230" cy="148" r="12" stroke="#f5b83d" stroke-dasharray="46 80"/></g><g fill="#2c3632"><rect x="22" y="40" width="60" height="8" rx="4"/><rect x="120" y="40" width="60" height="8" rx="4"/><rect x="218" y="40" width="60" height="8" rx="4"/></g></svg>'],
+  transcript: ['Make clips from the transcript', 'Search everything that was said, highlight a passage, and turn it into a clip — no scrubbing through video.', ['Search every word instantly', 'Highlight text to create a clip', 'See which lines are already in a clip', 'Fix names and brand words everywhere at once'],
+    '<svg viewBox="0 0 300 200"><g fill="#2c3632"><rect x="20" y="30" width="230" height="10" rx="5"/><rect x="20" y="54" width="180" height="10" rx="5"/><rect x="20" y="102" width="210" height="10" rx="5"/><rect x="20" y="126" width="150" height="10" rx="5"/><rect x="20" y="150" width="200" height="10" rx="5"/></g><rect x="16" y="74" width="250" height="18" rx="5" fill="#12b76a55"/><rect x="20" y="78" width="240" height="10" rx="5" fill="#12b76a"/></svg>'],
+  editor: ['A full clip editor', 'Fine-tune any clip: captions, zooms, sound, framing and timing, with a live preview.', ['9 animated caption styles with AI keyword highlights and emojis', 'Smart zooms, pause removal and sound effects', 'Face-tracking reframe for 9:16, 1:1 and 16:9', 'Trim by text, keyboard shortcuts, live preview'],
+    '<svg viewBox="0 0 300 200"><rect x="40" y="10" width="100" height="180" rx="12" fill="#1c2421"/><rect x="56" y="128" width="68" height="14" rx="4" fill="#ffd600"/><rect x="62" y="148" width="56" height="10" rx="4" fill="#fff"/><g fill="#2c3632"><rect x="165" y="20" width="115" height="12" rx="6"/><rect x="165" y="46" width="115" height="30" rx="8"/><rect x="165" y="86" width="115" height="30" rx="8"/><rect x="165" y="126" width="115" height="30" rx="8"/></g><circle cx="270" cy="61" r="6" fill="#12b76a"/></svg>'],
+  brand: ['Brand kit', 'Make every clip look like yours — and save as many brand looks as you need.', ['Logo watermark with position, size and opacity', 'Call-to-action end card', 'Your caption style and colors, saved', 'Unlimited saved brands, applied in one click'],
+    '<svg viewBox="0 0 300 200"><rect x="100" y="10" width="100" height="180" rx="12" fill="#1c2421"/><rect x="164" y="22" width="26" height="12" rx="4" fill="#12b76a"/><rect x="118" y="160" width="64" height="16" rx="8" fill="#ffd600"/><g><circle cx="40" cy="60" r="14" fill="#ffd600"/><circle cx="40" cy="100" r="14" fill="#12b76a"/><circle cx="40" cy="140" r="14" fill="#fff"/><circle cx="260" cy="60" r="14" fill="#ff6a3d"/><circle cx="260" cy="100" r="14" fill="#00e5ff"/></g></svg>'],
+  coach: ['AI coach', 'Claude reviews a clip like a senior editor and tells you exactly how to make it stronger.', ['3–5 specific fixes for that clip', '3 hook title variants to test', 'A better start and end point, applied in one click', 'Ready-to-post copy for TikTok, Reels, Shorts, LinkedIn and X'],
+    '<svg viewBox="0 0 300 200"><path d="M150 30l10 28 28 10-28 10-10 28-10-28-28-10 28-10z" fill="#12b76a"/><g fill="#2c3632"><rect x="40" y="120" width="220" height="12" rx="6"/><rect x="40" y="142" width="180" height="12" rx="6"/><rect x="40" y="164" width="200" height="12" rx="6"/></g></svg>'],
+  export: ['Export everything at once', 'Render every clip in one go, then save the ones you want.', ['1080p MP4 with captions, zooms and sound baked in', 'Pause removal and voice enhance applied', 'Cover image and captions file for each clip', 'Nothing expires — your files stay on your device'],
+    '<svg viewBox="0 0 300 200"><g fill="#1c2421"><rect x="30" y="30" width="240" height="30" rx="8"/><rect x="30" y="80" width="240" height="30" rx="8"/><rect x="30" y="130" width="240" height="30" rx="8"/></g><rect x="30" y="30" width="240" height="30" rx="8" fill="#12b76a44"/><rect x="30" y="80" width="150" height="30" rx="8" fill="#12b76a44"/><g fill="#fff"><circle cx="252" cy="45" r="7"/></g></svg>'],
+};
+function showEmpty(where) {
+  const e = EMPTY[where]; if (!e) return;
+  if (!$('tDrawer').hidden) closeTranscript();
+  $('home').hidden = true; $('results').hidden = true; $('work').hidden = true; $('empty').hidden = false;
+  $('emTitle').textContent = e[0]; $('emLead').textContent = e[1];
+  $('emList').innerHTML = ''; e[2].forEach((x) => $('emList').append(el('li', '', x)));
+  $('emArt').innerHTML = e[3]; S.emptyFor = where;
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+$('emGo').onclick = () => { $('empty').hidden = true; $('home').hidden = false; navSync(); setTimeout(() => $('zone').focus(), 50); };
+function currentView() {
+  if (!$('empty').hidden) return S.emptyFor;
+  if (!$('tDrawer').hidden) return 'transcript';
+  if (!$('keys').hidden) return 'keys';
+  if (!$('batch').hidden) return 'export';
+  if (!$('editor').hidden) { const tab = document.querySelector('.tabs button.on')?.dataset.tab; return tab === 'brand' ? 'brand' : tab === 'post' ? 'coach' : 'editor'; }
+  if (!$('results').hidden) return 'clips';
+  if (!$('work').hidden) return 'create';
+  return 'create';
+}
+function editorTab(tab) { document.querySelector(`.tabs button[data-tab="${tab}"]`)?.click(); }
+async function go(where) {
+  const has = S.clips.length > 0;
+  if (where !== 'create' && where !== 'keys' && !has) { showEmpty(where); navSync(); return; }
+  $('empty').hidden = true;
+  if (where !== 'transcript' && !$('tDrawer').hidden) closeTranscript();
+  $('keys').hidden = true;
+  const leaveEditor = () => { if (!$('editor').hidden && !S.exporting) { stopPlay(); $('editor').hidden = true; document.body.style.overflow = ''; renderGrid(); } };
+  if (where === 'create') { if (S.exporting) return; leaveEditor(); $('empty').hidden = true; if (S.clips.length && !$('work').hidden) return; $('results').hidden = true; $('home').hidden = false; }
+  else if (where === 'clips') { leaveEditor(); $('home').hidden = true; $('work').hidden = true; $('results').hidden = false; }
+  else if (where === 'transcript') { leaveEditor(); $('home').hidden = true; $('results').hidden = false; openTranscript(); }
+  else if (where === 'editor' || where === 'brand' || where === 'coach') {
+    if ($('editor').hidden) await openEditor(S.current && S.clips.includes(S.current) ? S.current : [...S.clips].sort((a, b) => b.score - a.score)[0]);
+    editorTab(where === 'brand' ? 'brand' : where === 'coach' ? 'post' : 'cap');
+  }
+  else if (where === 'export') { leaveEditor(); $('home').hidden = true; $('results').hidden = false; $('batchGo').click(); }
+  else if (where === 'keys') $('keys').hidden = false;
+  navSync();
+}
+const navEl = $('mainNav');
+navEl.querySelectorAll('button').forEach((b) => b.onclick = () => go(b.dataset.go));
+let navLast = '';
+function navSync() {
+  const v = currentView(), has = S.clips.length > 0;
+  navEl.querySelectorAll('button').forEach((b) => { b.classList.toggle('on', b.dataset.go === v); b.disabled = false; b.classList.toggle('pre', !has && !['create', 'keys'].includes(b.dataset.go)); });
+  const on = navEl.querySelector('button.on'), ind = navEl.querySelector('.nind');
+  if (on && ind) { ind.style.left = on.offsetLeft + 'px'; ind.style.width = on.offsetWidth + 'px'; }
+  const hh = document.querySelector('header').offsetHeight; document.documentElement.style.setProperty('--hh', hh + 'px');
+  navLast = v;
+}
+setInterval(navSync, 300); addEventListener('resize', navSync); navSync();
+}
