@@ -12,35 +12,22 @@
 
 ## Get Clipmint
 
-| Your device | Easiest way | Also works |
-| --- | --- | --- |
-| **Windows 10 / 11** | [Web app](https://bennettc1213.github.io/clipmint-app/) | Installer `Clipmint-…-win-x64.exe` (or `arm64`), or the no-install `Clipmint-…-windows-portable.exe` from [Releases](https://github.com/bennettc1213/clipmint-app/releases/latest) |
-| **macOS** (Intel and Apple silicon) | [Web app](https://bennettc1213.github.io/clipmint-app/) | `Clipmint-…-mac-universal.dmg` from [Releases](https://github.com/bennettc1213/clipmint-app/releases/latest) |
-| **Linux** | [Web app](https://bennettc1213.github.io/clipmint-app/) | `.AppImage` (x64 and arm64) or `.deb` from [Releases](https://github.com/bennettc1213/clipmint-app/releases/latest) |
-| **ChromeOS / Chromebook** | [Web app](https://bennettc1213.github.io/clipmint-app/), then Install (see below) | Linux `.deb` in the Linux container |
-| **Android** | [Web app](https://bennettc1213.github.io/clipmint-app/) in Chrome, then Install | — |
-| **iPhone / iPad** | [Web app](https://bennettc1213.github.io/clipmint-app/) in Safari, then Share → Add to Home Screen | — |
-| **Anything with a modern browser** | [Web app](https://bennettc1213.github.io/clipmint-app/) | Download `Clipmint-web-….zip` and run it locally (below) |
+### Direct downloads (always the latest version)
 
-### Install it like an app (no app store)
-- **Chrome / Edge (Windows, Mac, Linux, ChromeOS, Android):** open the web app, then click the install icon in the address bar (or menu → *Install Clipmint*).
-- **Safari (iPhone, iPad, Mac):** Share → *Add to Home Screen* / *Add to Dock*.
+| Your device | Download |
+| --- | --- |
+| **Windows 10 / 11** (most PCs) | [⬇ Clipmint-Windows-x64.exe](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Windows-x64.exe) |
+| **Windows on ARM** (Snapdragon / Surface Pro X) | [⬇ Clipmint-Windows-arm64.exe](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Windows-arm64.exe) |
+| **Windows, no install** | [⬇ Clipmint-Windows-Portable.exe](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Windows-Portable.exe) |
+| **macOS** (Intel and Apple silicon) | [⬇ Clipmint-macOS.dmg](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-macOS.dmg) |
+| **Linux x64** | [⬇ AppImage](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Linux-x64.AppImage) · [⬇ .deb](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Linux-x64.deb) |
+| **Linux ARM64** (Raspberry Pi 4/5, ARM laptops) | [⬇ AppImage](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Linux-arm64.AppImage) |
+| **ChromeOS / Chromebook** | [Web app](https://bennettc1213.github.io/clipmint-app/) → Install, or the Linux [.deb](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Linux-x64.deb) |
+| **Android** | [Web app](https://bennettc1213.github.io/clipmint-app/) in Chrome → ⋮ → Install app |
+| **iPhone / iPad** | [Web app](https://bennettc1213.github.io/clipmint-app/) in Safari → Share → Add to Home Screen |
+| **Anything with a browser, offline** | [⬇ Clipmint-Web.zip](https://github.com/bennettc1213/clipmint-app/releases/latest/download/Clipmint-Web.zip) (run locally, see below) |
 
-After the first run, Clipmint and its AI models are cached, so it opens even without internet (AI clip picking needs internet).
-
-### Run it locally from the zip
-Download `Clipmint-web-….zip` from [Releases](https://github.com/bennettc1213/clipmint-app/releases/latest), unzip, then:
-- **Windows:** double-click `scripts/start-windows.bat` (nothing to install).
-- **macOS:** double-click `scripts/start-mac.command` (uses Python 3 or Node.js if you have one).
-- **Linux:** run `scripts/start-linux.sh`.
-
-It opens `http://localhost:8080`. Opening `index.html` directly from a folder won't work, because browsers block the AI models on `file://` pages.
-
-### First-launch warnings (the apps aren't code-signed yet)
-- **Windows:** "Windows protected your PC" → *More info* → *Run anyway*.
-- **macOS:** right-click the app → *Open* → *Open*. If macOS says it's damaged, run `xattr -cr /Applications/Clipmint.app` in Terminal.
-
----
+All versions: [Releases page](https://github.com/bennettc1213/clipmint-app/releases)
 
 ## What it does
 

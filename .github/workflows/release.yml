@@ -49,6 +49,19 @@ jobs:
           (cd out && zip -qr ../Clipmint-web-${{ steps.v.outputs.tag }}.zip .)
       - uses: actions/download-artifact@v4
         with: { path: dl, merge-multiple: true }
+      - name: Give every download a stable name (so /releases/latest/download/<name> never 404s)
+        run: |
+          set -e
+          mkdir -p rel
+          cp dl/*-win-x64.exe            rel/Clipmint-Windows-x64.exe
+          cp dl/*-win-arm64.exe          rel/Clipmint-Windows-arm64.exe
+          cp dl/*-windows-portable.exe   rel/Clipmint-Windows-Portable.exe
+          cp dl/*-mac-universal.dmg      rel/Clipmint-macOS.dmg
+          cp dl/*-linux-x86_64.AppImage  rel/Clipmint-Linux-x64.AppImage
+          cp dl/*-linux-arm64.AppImage   rel/Clipmint-Linux-arm64.AppImage
+          cp dl/*-linux-amd64.deb        rel/Clipmint-Linux-x64.deb
+          cp Clipmint-web-${{ steps.v.outputs.tag }}.zip rel/Clipmint-Web.zip
+          ls -la rel
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.v.outputs.tag }}
@@ -60,13 +73,13 @@ jobs:
 
             | Download | For |
             | --- | --- |
-            | `Clipmint-…-win-x64.exe` / `win-arm64.exe` | Windows installer |
-            | `Clipmint-…-windows-portable.exe` | Windows, no install |
-            | `Clipmint-…-mac-universal.dmg` | macOS (Intel + Apple silicon) |
-            | `.AppImage` / `.deb` | Linux and ChromeOS Linux |
-            | `Clipmint-web-….zip` | Run locally on anything (see README) |
+            | `Clipmint-Windows-x64.exe` | Windows installer (most PCs) |
+            | `Clipmint-Windows-arm64.exe` | Windows on ARM (Surface Pro X, Snapdragon laptops) |
+            | `Clipmint-Windows-Portable.exe` | Windows, no install |
+            | `Clipmint-macOS.dmg` | macOS (Intel + Apple silicon) |
+            | `Clipmint-Linux-x64.AppImage` / `-arm64.AppImage` / `-x64.deb` | Linux and ChromeOS Linux |
+            | `Clipmint-Web.zip` | Run locally on anything (see README) |
 
             Apps aren't code-signed yet: on Windows click *More info → Run anyway*; on macOS right-click the app → *Open*.
-          files: |
-            dl/*
-            Clipmint-web-${{ steps.v.outputs.tag }}.zip
+          fail_on_unmatched_files: true
+          files: rel/*
