@@ -53,6 +53,10 @@ It opens `http://localhost:8080`. Opening `index.html` directly from a folder wo
 - **AI coach** — tips, 3 hook-title variants, a better start/end, and post copy for TikTok, Reels, Shorts, LinkedIn and X.
 - **Brand kits** — logo watermark, end-card call to action, unlimited saved brands.
 - **Audio** — voice enhance and background music that ducks under speech.
+- **Timeline editor** — CapCut-style: split (S), delete pieces, drag to trim, per-piece speed (0.5x–3x) and volume, undo/redo.
+- **Elements** — titles, text, label pills, highlighter, lower thirds, number badges, part labels, arrows, circles, underlines, boxes, TikTok-style comment replies, subscribe and follow buttons, emoji stickers. Drag them on the preview, time them on the timeline.
+- **B-roll** — drop in your own images or video as full-screen cutaways or picture-in-picture, with a slow Ken Burns zoom.
+- **Look** — 8 color presets, brightness, contrast, saturation, vignette, film grain, cinematic bars, and transitions at your cuts (zoom punch, flash, whip, glitch, dip to black).
 - **Export** — 1080p MP4 (or WebM), export all clips at once, cover images, SRT captions.
 - **Nothing expires** — transcripts are saved on your device, so re-opening a video is instant.
 
