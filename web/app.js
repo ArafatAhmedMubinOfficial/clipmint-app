@@ -233,12 +233,13 @@ async function run() {
     if (!clips || !clips.length) clips = localClips();
     if (!clips.length) clips = localClips([Math.min(8, S.duration * 0.3), Math.max(15, Math.min(90, S.duration))]);
     S.clips = clips.map(finishClip);
+    S.clips.forEach(scoreClip);
     stage('ai', 'ok', `${S.clips.length} clips`);
     stage('thumbs', 'on');
     showResults();
     for (const c of S.clips) await drawThumb(c);
     stage('thumbs', 'ok');
-    trackAll();
+    trackAll().then(researchAll);
   } catch (err) {
     console.error(err);
     const b = $('errBox'); b.hidden = false; b.textContent = 'Something went wrong: ' + (err.message || err);
@@ -326,10 +327,16 @@ Rules:
 - Use only timestamps that exist in the transcript (start = a line's start time, end = a line's end time).
 - Clips must not overlap. Prefer variety of topics.
 ${focus ? `- The user wants moments matching: "${focus}". Only pick moments relevant to that.\n` : ''}
-Score each clip 0-99 on: hook (first 3 seconds stop the scroll), flow (coherent, no dead air), value (insight, emotion, humor or story payoff), trend (fits what performs on short-form now). virality = weighted overall 0-99 (hook 35%, value 30%, flow 20%, trend 15%). Be honest and spread the scores; not every clip is 90+.
+Score each clip 0-99 with this rubric. Anchor every score to evidence in the transcript.
+- hook (first 3 seconds): 90+ = the opening line alone would stop a stranger (bold claim, specific number, conflict, or a question they need answered). 70 = clear and relevant but ordinary. 50 = slow, generic or needs context. Under 40 = starts mid-thought or with filler.
+- flow: 90+ = tight, one idea, no detours or dead air, ends on a clean payoff. 70 = mostly tight with one slow patch. 50 = rambling or the payoff is weak. Under 40 = cuts off or depends on earlier context.
+- value: 90+ = a specific, surprising insight, number, story payoff or laugh the viewer would share. 70 = useful but familiar. 50 = vague or obvious. Under 40 = no takeaway.
+- trend: how well this topic and format match what performs on TikTok, Reels and Shorts right now. 50 = no particular signal either way.
+- virality: your overall judgment.
+Calibration: in a typical video the clips should average 55-70. A clip may get 90+ only if hook, flow AND value are all 85 or higher, and at most one clip per video should reach 90 unless the material is truly exceptional. Never give round "safe" numbers to everything; spread the scores.
 
 Return ONLY JSON:
-{"clips":[{"start":12.3,"end":58.1,"title":"punchy 3-8 word title","hook_text":"on-screen hook, max 8 words","virality":87,"hook":90,"flow":82,"value":88,"trend":80,"why":"one sentence on why this will perform","caption":"1-2 sentence social post caption","hashtags":["#tag1","#tag2","#tag3"],"keywords":["money","never","doubled"],"emojis":[{"word":"money","emoji":"💰"}]}]}
+{"clips":[{"start":12.3,"end":58.1,"title":"punchy 3-8 word title","hook_text":"on-screen hook, max 8 words","virality":72,"hook":78,"flow":70,"value":74,"trend":60,"evidence":{"hook":"quote the opening words + why they work or not","flow":"...","value":"the specific takeaway","trend":"..."},"weaknesses":["the main thing holding it back"],"why":"one sentence on why this will perform","caption":"1-2 sentence social post caption","hashtags":["#tag1","#tag2","#tag3"],"keywords":["money","never","doubled"],"emojis":[{"word":"money","emoji":"💰"}]}]}
 
 For captions: "keywords" = 6-12 single words copied exactly from inside that clip's transcript that a pro editor would color-highlight (numbers, power words, names, the punchline word). "emojis" = 2-5 entries, each pairing one exact word from inside the clip with one fitting emoji.
 
@@ -356,6 +363,9 @@ ${lines}`;
       start: s, end: e, title: String(c.title || 'Untitled clip').slice(0, 90), hookText: String(c.hook_text || c.title || '').slice(0, 70),
       score: clamp(Math.round(+c.virality || 0), 1, 99),
       sub: { Hook: clamp(+c.hook || 0, 0, 99), Flow: clamp(+c.flow || 0, 0, 99), Value: clamp(+c.value || 0, 0, 99), Trend: clamp(+c.trend || 0, 0, 99) },
+      ai: { virality: clamp(+c.virality || 0, 0, 99), hook: clamp(+c.hook || 0, 0, 99), flow: clamp(+c.flow || 0, 0, 99), value: clamp(+c.value || 0, 0, 99), trend: clamp(+c.trend || 0, 0, 99),
+        evidence: c.evidence && typeof c.evidence === 'object' ? Object.fromEntries(Object.entries(c.evidence).map(([k, v]) => [k, String(v).slice(0, 240)])) : {},
+        weaknesses: (Array.isArray(c.weaknesses) ? c.weaknesses : []).map(String).slice(0, 4) },
       why: String(c.why || ''), caption: String(c.caption || ''), tags: (Array.isArray(c.hashtags) ? c.hashtags : []).map(String).slice(0, 8),
       kw: (Array.isArray(c.keywords) ? c.keywords : []).map(String).slice(0, 14),
       emo: (Array.isArray(c.emojis) ? c.emojis : []).filter((e) => e && e.word && e.emoji).map((e) => ({ word: String(e.word), emoji: String(e.emoji).slice(0, 8) })).slice(0, 6),
@@ -444,7 +454,7 @@ function renderGrid() {
   const g = $('grid'); g.innerHTML = '';
   const list = [...S.clips].sort((a, b) => $('sortBy').value === 'time' ? a.start - b.start : b.score - a.score);
   list.forEach((c, idx) => {
-    const card = el('article', 'clip spot'); card.style.animationDelay = (idx * 0.06) + 's';
+    const card = el('article', 'clip spot'); card.dataset.id = c.id; card.style.animationDelay = (idx * 0.06) + 's';
     const th = el('div', 'thumb'); th.onclick = () => openEditor(c);
     if (!c.thumb) { c.thumb = document.createElement('canvas'); }
     th.append(c.thumb);
@@ -516,8 +526,7 @@ async function trackAll() {
   const f = await getFD();
   for (const c of S.clips) {
     if (!c.track) await trackClip(c, f);
-    const tk = document.querySelector(`[data-trk="${c.id}"]`);
-    if (tk) tk.textContent = trackLabel(c);
+    scoreClip(c); updateCard(c);
     await drawThumb(c);
     if (S.current === c) { $('eTrackNote').textContent = trackNote(c); if (!S.playing) renderAt(curT()); }
   }
@@ -553,6 +562,7 @@ async function trackClip(c, f) {
   }
   const haveFace = samples.filter((s) => s.faces.length).length;
   c.trackSrc = haveFace > samples.length * 0.3 ? 'face' : 'motion';
+  c.faceRatio = samples.length ? haveFace / samples.length : 0;
   c.faces2 = n ? two / n : 0;
   // primary subject path
   let last = 0.5; const raw = samples.map((s) => { const v = c.trackSrc === 'face' ? (s.faces[0]?.x ?? null) : s.mx; if (v != null) last = v; return { t: s.t, x: v ?? last, y: s.faces[0]?.y ?? 0.4 }; });
@@ -2218,5 +2228,220 @@ openEditor = async function (c) {
   renderOvPanel(); renderTL(); buildThumbs(c).then(() => renderLookPanel());
   setTimeout(renderLookPanel, 400);
 };
+
+
+/* =====================================================================
+   Virality scoring: measured signals + AI rubric + live research,
+   blended with caps so a high score has to be earned
+   ===================================================================== */
+const SC = {
+  power: /^(secret|mistake|mistakes|never|always|truth|stop|biggest|worst|best|crazy|insane|million|billion|money|nobody|everyone|wrong|actually|hack|lesson|realized|important|free|fired|quit|broke|rich|dangerous|illegal|proof|exposed|why|how)$/i,
+  dangling: /^(and|so|but|because|which|that|it|he|she|they|this|those|these|also|then|or|anyway|like|um|uh|yeah|right|okay|ok)$/i,
+  backref: /\b(as i said|like i said|as i mentioned|like i mentioned|earlier|before that|going back to|the other thing)\b/i,
+  action: /^(do|try|start|stop|use|build|hire|pick|write|ask|charge|raise|cut|focus|post|test|learn|save|invest|quit|make)$/i,
+  intense: /^(really|insane|crazy|love|hate|never|always|best|worst|literally|absolutely|completely|massive|huge|terrible|amazing|shocking)$/i,
+  contrast: /^(but|actually|however|instead|except|although|yet)$/i,
+  payoff: /\b(that's why|the point is|the lesson|the secret|here's the thing|remember|so if you|the truth is|that's how|which means)\b/i,
+};
+const FACTORS = [
+  ['hook', 'Hook (first 3s)', 0.25], ['value', 'Value density', 0.18], ['payoff', 'Payoff / ending', 0.14], ['pacing', 'Pacing', 0.12],
+  ['context', 'Stands alone', 0.12], ['emotion', 'Energy & emotion', 0.08], ['length', 'Length fit', 0.06], ['visual', 'On-camera presence', 0.05],
+];
+function clipWordsRaw(c) { return S.words.filter((w) => w.s >= c.start - 0.05 && w.e <= c.end + 0.05).map((w) => ({ ...w, w: c.edits?.[w.id] ?? w.w })); }
+function measure(c) {
+  const ws = clipWordsRaw(c), n = ws.length, dur = Math.max(1, c.end - c.start);
+  const text = ws.map((w) => w.w).join(' '), norm2 = (x) => x.toLowerCase().replace(/[^a-z0-9'$%]/g, '');
+  const F = {}; const note = (k, d, msg) => { F[k].v += d; F[k].notes.push((d >= 0 ? '+' : '−') + ' ' + msg); };
+  for (const [k] of FACTORS) F[k] = { v: 0, notes: [] };
+  // hook
+  F.hook.v = 42;
+  const first = ws.filter((w) => w.s < c.start + 3), firstTxt = first.map((w) => w.w).join(' ');
+  const lead = n ? ws[0].s - c.start : dur;
+  if (/\?/.test(firstTxt) || /^(why|how|what|who|when|did|do|is|are|can|would)$/i.test(norm2(ws[0]?.w || ''))) note('hook', 12, 'opens with a question');
+  if (first.some((w) => /\d/.test(w.w))) note('hook', 10, 'a specific number in the first 3s');
+  const pw = first.filter((w) => SC.power.test(norm2(w.w))).length; if (pw) note('hook', Math.min(2, pw) * 8, `power word${pw > 1 ? 's' : ''}: “${first.filter((w) => SC.power.test(norm2(w.w))).slice(0, 2).map((w) => norm2(w.w)).join('”, “')}”`);
+  if (first.some((w) => /^(you|your|you're)$/i.test(norm2(w.w)))) note('hook', 6, 'speaks to the viewer (“you”)');
+  if (first.length >= 7) note('hook', 6, `fast start: ${first.length} words in 3s`); else if (first.length < 4) note('hook', -10, `slow start: only ${first.length} words in 3s`);
+  if (lead > 0.6) note('hook', -Math.round(Math.min(25, lead * 12)), `${lead.toFixed(1)}s before the first word`);
+  if (n && SC.dangling.test(norm2(ws[0].w))) note('hook', -14, `starts on “${ws[0].w}”`);
+  // pacing
+  const sil = (S.silences || []).reduce((a, [x, y]) => a + Math.max(0, Math.min(y, c.end) - Math.max(x, c.start)), 0), silR = sil / dur;
+  const wps = n / Math.max(1, dur - sil);
+  F.pacing.v = Math.round(92 - 26 * Math.abs(wps - 3.0)); F.pacing.notes.push(`· ${wps.toFixed(1)} words/sec while talking (sweet spot 2.6–3.6)`);
+  if (silR > 0.12) note('pacing', -Math.round((silR - 0.12) * 120), `${Math.round(silR * 100)}% silence (pause removal will help)`);
+  const fill = ws.filter((w) => FILLER.test(w.w)).length; if (fill) note('pacing', -Math.min(15, fill * 4), `${fill} filler word${fill > 1 ? 's' : ''}`);
+  // payoff
+  F.payoff.v = 50;
+  const last = ws.slice(-14).map((w) => w.w).join(' ');
+  if (n && /[.!?]["']?$/.test(ws[n - 1].w)) note('payoff', 18, 'ends on a complete sentence'); else note('payoff', -22, 'ends mid-sentence');
+  if (SC.payoff.test(last)) note('payoff', 14, 'closes with a takeaway line');
+  if (/!/.test(last)) note('payoff', 6, 'ends with energy');
+  if (/\d/.test(last)) note('payoff', 6, 'concrete result in the ending');
+  // context
+  F.context.v = 86;
+  if (n && SC.dangling.test(norm2(ws[0].w))) note('context', -24, `first word “${ws[0].w}” depends on what came before`);
+  if (SC.backref.test(text)) note('context', -20, 'refers back to earlier in the video');
+  const firstFive = ws.slice(0, 5).map((w) => norm2(w.w)); if (firstFive.filter((x) => /^(it|they|he|she|this|that|them)$/.test(x)).length >= 2) note('context', -10, 'opening relies on pronouns with no subject');
+  // value
+  F.value.v = 40;
+  const nums = ws.filter((w) => /\d/.test(w.w)).length; if (nums) note('value', Math.min(24, nums * 6), `${nums} specific number${nums > 1 ? 's' : ''}`);
+  const props = ws.slice(1).filter((w, i) => /^[A-Z][a-z]/.test(w.w) && !/[.!?]$/.test(ws[i].w)).length; if (props) note('value', Math.min(15, props * 3), `${props} named thing${props > 1 ? 's' : ''} (names, brands, places)`);
+  const acts = ws.filter((w) => SC.action.test(norm2(w.w))).length; if (acts) note('value', Math.min(15, acts * 3), `${acts} action verb${acts > 1 ? 's' : ''} — tells people what to do`);
+  if (/\b(how to|here's how|the reason|because)\b/i.test(text)) note('value', 6, 'explains a how or why');
+  if (n < 25) note('value', -10, 'very little said');
+  // emotion
+  F.emotion.v = 45;
+  const ex = (text.match(/!/g) || []).length; if (ex) note('emotion', Math.min(18, ex * 6), `${ex} exclamation${ex > 1 ? 's' : ''}`);
+  const it = ws.filter((w) => SC.intense.test(norm2(w.w))).length; if (it) note('emotion', Math.min(24, it * 4), `${it} intense word${it > 1 ? 's' : ''}`);
+  const ct = ws.filter((w) => SC.contrast.test(norm2(w.w))).length; if (ct) note('emotion', Math.min(16, ct * 4), `${ct} contrast turn${ct > 1 ? 's' : ''} (“but”, “actually”)`);
+  if (/\b(i was|when i|my first|i remember|i lost|i made)\b/i.test(text)) note('emotion', 8, 'personal story');
+  // length
+  const kept = editPlan(c).kept;
+  F.length.v = kept >= 20 && kept <= 45 ? 95 : kept < 15 ? 60 : kept < 20 || kept <= 60 ? 80 : kept <= 90 ? 62 : 45;
+  F.length.notes.push(`· ${Math.round(kept)}s after edits (best range 20–45s)`);
+  // visual
+  if (c.faceRatio == null) { F.visual.v = 60; F.visual.notes.push('· still analyzing the frame'); }
+  else { F.visual.v = c.faceRatio >= 0.7 ? 88 : c.faceRatio >= 0.3 ? 66 : 48; F.visual.notes.push(`· a face is on screen ${Math.round(c.faceRatio * 100)}% of the time`); }
+  for (const k in F) F[k].v = clamp(Math.round(F[k].v), 0, 99);
+  const total = Math.round(FACTORS.reduce((a, [k, , w]) => a + F[k].v * w, 0));
+  return { F, total };
+}
+function scoreClip(c) {
+  ensureSegs(c);
+  const m = measure(c), ai = c.ai && c.ai.virality ? c.ai : null, rs = c.research && c.research.ok ? c.research : null;
+  const parts = [['Signals', m.total, 0.45]];
+  if (ai) parts.push(['AI review', ai.virality, 0.35]);
+  if (rs) parts.push(['Research', rs.trend_score, rs.live ? 0.2 : 0.1]);
+  const wsum = parts.reduce((a, p) => a + p[2], 0);
+  let raw = parts.reduce((a, p) => a + p[1] * p[2], 0) / wsum;
+  const caps = [], F = m.F;
+  if (ai && Math.abs(ai.virality - m.total) > 25) { raw -= Math.abs(ai.virality - m.total) * 0.1; caps.push(`AI review (${ai.virality}) and measured signals (${m.total}) disagree, so the score is pulled down`); }
+  let cap = 99;
+  const limit = (v, why) => { if (v < cap) cap = v; caps.push(why); };
+  if (F.hook.v < 45) limit(74, `capped at 74: the hook scores ${F.hook.v} (needs 45+)`);
+  if (F.context.v < 55) limit(70, `capped at 70: it doesn't stand alone (${F.context.v})`);
+  if (F.payoff.v < 45) limit(78, `capped at 78: weak ending (${F.payoff.v})`);
+  const elite = F.hook.v >= 80 && F.value.v >= 70 && F.payoff.v >= 70 && (!ai || ai.virality >= 85) && (!rs || rs.trend_score >= 70);
+  if (!elite) limit(89, '90+ needs hook 80+, value 70+, payoff 70+' + (ai ? ', AI review 85+' : '') + (rs ? ', research trend 70+' : ''));
+  if (!(rs && rs.live && (rs.comparables || []).length >= 2)) limit(94, '95+ needs live research with 2+ comparable clips');
+  const score = clamp(Math.round(Math.min(raw, cap)), 1, 99);
+  const avg = (a, b) => b == null ? a : Math.round((a + b) / 2);
+  c.score = score;
+  c.sub = {
+    Hook: avg(F.hook.v, ai?.hook),
+    Flow: avg(Math.round((F.pacing.v + F.context.v + F.payoff.v) / 3), ai?.flow),
+    Value: avg(Math.round(F.value.v * 0.7 + F.emotion.v * 0.3), ai?.value),
+    Trend: rs ? rs.trend_score : ai ? ai.trend : 50,
+  };
+  c.scoring = { m, parts, raw: Math.round(raw), cap: cap < 99 ? cap : null, caps: caps.filter((x, i, a) => a.indexOf(x) === i), score };
+  return c;
+}
+function scoreBand(v) { return v >= 85 ? 'Exceptional' : v >= 75 ? 'Strong' : v >= 60 ? 'Decent' : v >= 45 ? 'Weak' : 'Poor'; }
+
+/* ---------- live research per clip ---------- */
+let researchOn = false;
+async function researchClip(c, force) {
+  if (!sampleFn || (c.research && c.research.ok && !force)) return;
+  let live = false;
+  try { live = !STANDALONE && !!(await sampleFn.limits?.())?.webSearch; } catch {}
+  c.research = { pending: true }; updateCard(c);
+  const words = clipWordsRaw(c).map((w) => w.w).join(' ').slice(0, 2500);
+  const prompt = `You research short-form video performance for a creator. They want to post this clip on TikTok, Instagram Reels and YouTube Shorts.
+Clip title: "${c.title}"
+Clip transcript: """${words}"""
+
+${live ? 'Use web search.' : 'You cannot browse; answer from what you know and say so in trend_evidence.'} Find:
+1. How this topic and this format (talking head, the hook style it uses) are performing on short-form platforms recently.
+2. Two to four comparable short clips, creators or posts on the same topic or with the same hook pattern that performed well. Only include ones you actually found${live ? ', with their real URLs' : ''}. Never invent view counts or links.
+3. What those do that this clip could do better.
+
+Return ONLY JSON:
+{"topic":"2-5 words","format":"short description","trend":"rising|steady|falling|unknown","trend_score":0-100 (50 means no clear evidence either way; above 70 only with evidence the topic is performing now),"trend_evidence":"1-2 sentences on what you found","comparables":[{"title":"...","creator":"...","url":"https://...","why":"what made it work, one sentence"}],"do_better":["up to 3 specific changes"],"sources":[{"title":"...","url":"https://..."}]}`;
+  try {
+    let v;
+    for (let i = 0; i < 2; i++) {
+      try { v = await sampleFn.json(prompt, live ? { modelTier: 'default', webSearch: true } : { modelTier: 'default' }); break; }
+      catch (e) { if (e?.code === 'rate_limited' && i === 0) { await wait(8000); continue; } throw e; }
+    }
+    const safe = (u) => (typeof u === 'string' && /^https:\/\//.test(u) ? u : '');
+    c.research = {
+      ok: true, live, at: Date.now(), topic: String(v.topic || '').slice(0, 60), format: String(v.format || '').slice(0, 120),
+      trend: ['rising', 'steady', 'falling', 'unknown'].includes(v.trend) ? v.trend : 'unknown',
+      trend_score: clamp(Math.round(+v.trend_score || 50), 0, 99), trend_evidence: String(v.trend_evidence || '').slice(0, 400),
+      comparables: (Array.isArray(v.comparables) ? v.comparables : []).slice(0, 4).map((x) => ({ title: String(x.title || '').slice(0, 120), creator: String(x.creator || '').slice(0, 60), url: safe(x.url), why: String(x.why || '').slice(0, 220) })),
+      do_better: (Array.isArray(v.do_better) ? v.do_better : []).slice(0, 3).map((x) => String(x).slice(0, 200)),
+      sources: (Array.isArray(v.sources) ? v.sources : []).slice(0, 6).map((x) => ({ title: String(x.title || x.url || '').slice(0, 100), url: safe(x.url) })).filter((x) => x.url),
+    };
+  } catch (e) {
+    c.research = { ok: false, error: e?.code === 'rate_limited' ? 'Claude is busy — try again in a minute' : 'Research failed' };
+  }
+  scoreClip(c); updateCard(c);
+  if (S.current === c) renderScore(c);
+}
+async function researchAll() {
+  if (!sampleFn || researchOn) return; researchOn = true;
+  for (const c of [...S.clips].sort((a, b) => b.score - a.score)) {
+    if (c.research?.ok) continue;
+    await researchClip(c);
+    if (c.research && c.research.error && /busy/.test(c.research.error)) break;
+  }
+  researchOn = false;
+}
+function updateCard(c) {
+  const card = document.querySelector(`.clip[data-id="${c.id}"]`); if (!card) return;
+  const sc = card.querySelector('.score'); if (sc) { const R = 21, C = 2 * Math.PI * R, rings = sc.querySelectorAll('circle'); rings[1].style.stroke = scoreColor(c.score); rings[1].style.strokeDashoffset = C * (1 - c.score / 100); sc.querySelector('b').textContent = c.score; }
+  card.querySelectorAll('.subs > div').forEach((d) => { const k = d.childNodes[1]?.textContent?.trim(); const v = c.sub[k]; if (v == null) return; d.querySelector('b').textContent = Math.round(v); d.querySelector('u').style.width = v + '%'; });
+  const tk = card.querySelector('.trk'); if (tk) tk.textContent = (c.trackSrc ? trackLabel(c) + ' · ' : '') + (c.research?.pending ? 'researching similar clips…' : c.research?.ok ? `researched · ${c.research.comparables.length} comparable${c.research.comparables.length === 1 ? '' : 's'}` : scoreBand(c.score).toLowerCase());
+}
+
+/* ---------- "Why this score" panel (AI tab) ---------- */
+function renderScore(c) {
+  const box = $('eScore'); if (!box || !c) return; box.innerHTML = '';
+  if (!c.scoring) scoreClip(c);
+  const S2 = c.scoring;
+  const head = el('div', 'sc-head');
+  const big = el('div', 'sc-big', String(c.score)); big.style.color = scoreColor(c.score);
+  const hd = el('div'); hd.append(el('b', '', scoreBand(c.score)), el('small', '', S2.parts.map(([n, v, w]) => `${n} ${v} × ${Math.round(w / S2.parts.reduce((a, p) => a + p[2], 0) * 100)}%`).join(' + ') + ` = ${S2.raw}` + (S2.cap && S2.cap < S2.raw ? ` → capped at ${S2.cap}` : '')));
+  head.append(big, hd); box.append(head);
+  if (S2.caps.length) { const ul = el('ul', 'sc-caps'); S2.caps.forEach((x) => ul.append(el('li', '', x))); box.append(ul); }
+  box.append(el('p', 'sec', 'Measured from the clip'));
+  for (const [k, name, w] of FACTORS) {
+    const f = S2.m.F[k], row = el('details', 'sc-f');
+    const sm = el('summary'); const bar = el('i'); const u = el('u'); u.style.width = f.v + '%'; u.style.background = scoreColor(f.v); bar.append(u);
+    sm.append(el('span', '', name), bar, el('b', '', String(f.v)), el('small', '', Math.round(w * 100) + '%'));
+    row.append(sm); const ul = el('ul'); f.notes.forEach((x) => ul.append(el('li', x[0] === '−' ? 'neg' : x[0] === '+' ? 'pos' : '', x))); if (!f.notes.length) ul.append(el('li', '', 'No strong signals either way.')); row.append(ul);
+    box.append(row);
+  }
+  if (c.ai) {
+    box.append(el('p', 'sec', `AI review · ${c.ai.virality}`));
+    const ul = el('ul', 'sc-ev');
+    for (const [k, v] of Object.entries(c.ai.evidence || {})) if (v) { const li = el('li'); li.append(el('b', '', k[0].toUpperCase() + k.slice(1) + ' ' + (c.ai[k] ?? '') + ': '), document.createTextNode(v)); ul.append(li); }
+    (c.ai.weaknesses || []).forEach((x) => ul.append(el('li', 'neg', '− ' + x)));
+    if (ul.children.length) box.append(ul); else box.append(el('p', 'note', 'Picked by Claude without written evidence (older result).'));
+  }
+  box.append(el('p', 'sec', 'Research: similar clips'));
+  const r = c.research;
+  if (!sampleFn) box.append(el('p', 'note', 'Research needs AI. Connect a provider (badge at the top) to compare this clip with similar ones.'));
+  else if (!r) box.append(el('p', 'note', 'Queued — clips are researched one by one, best first.'));
+  else if (r.pending) box.append(el('p', 'note shim2', 'Searching for comparable clips and how this topic is performing…'));
+  else if (!r.ok) box.append(el('p', 'note', r.error || 'Research failed.'));
+  else {
+    const tr = el('div', 'sc-trend'); tr.append(el('span', 'tag ' + r.trend, r.trend), el('b', '', `Trend ${r.trend_score}`), el('small', '', r.topic + (r.live ? ' · live web search' : ' · model knowledge, no live search')));
+    box.append(tr); if (r.trend_evidence) box.append(el('p', 'note', r.trend_evidence));
+    for (const x of r.comparables) {
+      const card = el('div', 'sc-cmp'); const t = x.url ? Object.assign(el('a', '', x.title || x.url), { href: x.url, target: '_blank', rel: 'noopener' }) : el('b', '', x.title);
+      card.append(t); if (x.creator) card.append(el('small', '', x.creator)); if (x.why) card.append(el('p', '', x.why)); box.append(card);
+    }
+    if (!r.comparables.length) box.append(el('p', 'note', 'No comparable clips were found.'));
+    if (r.do_better.length) { box.append(el('p', 'sec', 'What the comparables do better')); const ul = el('ul', 'tips'); r.do_better.forEach((x) => ul.append(el('li', '', x))); box.append(ul); }
+    if (r.sources.length) { const s2 = el('p', 'note'); s2.append('Sources: '); r.sources.forEach((x, i) => { if (i) s2.append(' · '); s2.append(Object.assign(el('a', '', x.title), { href: x.url, target: '_blank', rel: 'noopener' })); }); box.append(s2); }
+  }
+  if (sampleFn) { const b = el('button', '', r?.ok ? 'Research again' : 'Research now'); b.onclick = () => researchClip(c, true).then(() => renderScore(c)); box.append(b); }
+}
+// keep the score honest as the clip is edited
+const _refresh = refresh;
+refresh = function () { _refresh(); const c = S.current; if (c && !S.playing) { clearTimeout(refresh.t); refresh.t = setTimeout(() => { scoreClip(c); renderScore(c); }, 400); } };
+const _open2 = openEditor;
+openEditor = async function (c) { await _open2(c); scoreClip(c); renderScore(c); };
 
 }

@@ -5,12 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Clipmint</title>
 <meta name="claude:search" content="Clipmint is an AI video clipping studio that turns a long video into short vertical clips. You drop in a video, it transcribes it in the browser, finds the strongest moments with a virality score, reframes to 9:16 with face tracking and adds animated captions, zooms and sound effects. It resembles OpusClip-style long-to-short repurposing tools, with a clean studio editor and MP4 export.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="manifest" href="manifest.webmanifest">
-<meta name="theme-color" content="#0e100f">
 <link rel="icon" href="icons/favicon-32.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;400;500;600&family=Inter:wght@400;500;600&family=Figtree:wght@700&display=swap">
 <style>
 @font-face{font-family:"Luckiest Guy";font-weight:400;font-display:block;src:url(fonts/luckiest-guy-latin-400-normal.woff2) format("woff2")}
@@ -341,7 +339,7 @@ header nav.mainnav{margin-left:28px;gap:2px;position:relative;overflow-x:auto;sc
       </div>
     </div>
     <div class="side">
-      <div class="tabs" role="tablist"><button class="on" data-tab="cap">Captions</button><button data-tab="elem">Elements</button><button data-tab="look">Look</button><button data-tab="fx">Effects</button><button data-tab="frame">Frame</button><button data-tab="brand">Brand</button><button data-tab="trim">Trim</button><button data-tab="post">AI</button><span class="ind"></span></div>
+      <div class="tabs" role="tablist"><button class="on" data-tab="cap">Captions</button><button data-tab="elem">Elements</button><button data-tab="look">Look</button><button data-tab="fx">Effects</button><button data-tab="frame">Frame</button><button data-tab="brand">Brand</button><button data-tab="trim">Trim</button><button data-tab="post">Score &amp; AI</button><span class="ind"></span></div>
       <div data-pane="cap" class="pane">
         <div style="display:grid;gap:14px">
           <div class="tpls" id="eTpls"></div>
@@ -445,6 +443,7 @@ header nav.mainnav{margin-left:28px;gap:2px;position:relative;overflow-x:auto;sc
       </div>
       <div data-pane="post" class="pane" hidden>
         <div style="display:grid;gap:12px">
+          <div id="eScore" class="scorebox"></div>
           <button class="go coachbtn" id="eCoach"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1l1.6 4.4L14 7l-4.4 1.6L8 13l-1.6-4.4L2 7l4.4-1.6z"/></svg><span>Review this clip with AI</span></button>
           <div id="eCoachOut" class="coach"></div>
           <div class="post" id="ePost"></div>
@@ -638,6 +637,27 @@ kbd{font:600 12px Inter,sans-serif;min-width:26px;height:26px;padding:0 7px;disp
 .looks button.on{border-color:var(--mint)}
 .tabs{overflow-x:auto;overflow-y:hidden;scrollbar-width:none;min-height:43px;flex:none}.tabs button{font-size:12.5px;padding:0 6px;flex:none;min-width:52px}
 @media(max-width:900px){.tlbar .lbl{display:none}}
+</style>
+<style>
+.scorebox{display:grid;gap:8px}
+.sc-head{display:flex;gap:14px;align-items:center}
+.sc-big{font:300 54px/1 "Inter Tight",sans-serif;letter-spacing:-.04em;font-variant-numeric:tabular-nums}
+.sc-head b{display:block;font:600 16px "Inter Tight",sans-serif}.sc-head small{color:var(--soft);font-size:12.5px;line-height:1.4;display:block}
+.sc-caps{margin:0;padding:10px 12px 10px 28px;background:color-mix(in srgb,#f5b83d 12%,transparent);border-radius:10px;font-size:13px;display:grid;gap:4px}
+.sc-f{border-bottom:1px solid var(--line)}
+.sc-f summary{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) 28px 34px;gap:10px;align-items:center;padding:8px 0;cursor:pointer;font-size:13.5px;list-style:none}
+.sc-f summary::-webkit-details-marker{display:none}
+.sc-f summary i{height:5px;border-radius:5px;background:var(--line);overflow:hidden}.sc-f summary u{display:block;height:100%;border-radius:5px}
+.sc-f summary b{text-align:right;font-variant-numeric:tabular-nums}.sc-f summary small{color:var(--soft);font-size:11.5px;text-align:right}
+.sc-f ul,.sc-ev{margin:0 0 10px;padding-left:4px;list-style:none;font-size:13px;display:grid;gap:3px;color:var(--soft)}
+.sc-f li.pos{color:var(--mintS)}.sc-f li.neg,.sc-ev li.neg{color:#d9503f}
+.sc-ev li{line-height:1.45}.sc-ev b{color:var(--ink)}
+.sc-trend{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.sc-trend small{color:var(--soft);font-size:12.5px}
+.tag{font-size:12px;font-weight:600;padding:3px 9px;border-radius:999px;background:var(--bg);border:1px solid var(--line);text-transform:capitalize}
+.tag.rising{background:color-mix(in srgb,var(--mint) 18%,transparent);border-color:transparent}.tag.falling{background:#e5484d1f;border-color:transparent}
+.sc-cmp{border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:grid;gap:3px}
+.sc-cmp a,.sc-cmp>b{font-weight:600;font-size:14px;color:var(--ink)}.sc-cmp small{color:var(--soft);font-size:12px}.sc-cmp p{margin:2px 0 0;font-size:13px}
+.shim2{background:linear-gradient(90deg,var(--soft) 30%,var(--mint) 50%,var(--soft) 70%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shim 1.6s linear infinite}
 </style>
 <video id="vA" muted playsinline preload="auto" hidden></video>
 <video id="vP" playsinline preload="auto" hidden></video>
