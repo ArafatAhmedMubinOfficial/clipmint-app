@@ -9,6 +9,7 @@ const ctx = await browser.newContext(device ? { ...devices[device] } : { viewpor
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
+page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') errors.push(m.type() + ': ' + m.text().slice(0, 200)); });
 let ok = false, why = '';
 try {
   await page.goto(url, { waitUntil: 'load' });
@@ -22,13 +23,15 @@ try {
   await page.waitForSelector('#eExport', { state: 'visible', timeout: 30e3 });
   await page.waitForTimeout(2000);
   await page.click('#eExport');
+  const spy = setInterval(async () => { try { console.log(T(), 'export…', await page.evaluate(() => { const v = document.getElementById('vP'); return document.getElementById('eExpTxt').textContent + ' | video t=' + v.currentTime.toFixed(2) + ' paused=' + v.paused + ' ready=' + v.readyState + ' muted=' + v.muted + (v.error ? ' err=' + v.error.code : ''); })); } catch {} }, 15000);
   await page.waitForFunction(() => { const o = document.getElementById('eOut'); return o && !o.hidden && /Done/.test(document.getElementById('eExpTxt').textContent); }, null, { timeout: 5 * 60e3, polling: 1000 });
+  clearInterval(spy);
   why = await page.textContent('#eExpTxt');
   console.log(T(), 'export:', why);
   ok = parseFloat((why.match(/([\d.]+) MB/) || [])[1] || '0') > 0.05;
 } catch (e) { why = String(e.message || e).split('\n')[0]; }
 await page.screenshot({ path: `shot-${engine}${device ? '-' + device.replace(/\W+/g, '_') : ''}.png` }).catch(() => {});
 console.log(ok ? 'PASS' : 'FAIL', engine, device || 'desktop', '-', why);
-if (errors.length) console.log('page errors:', errors.slice(0, 5));
+if (errors.length) console.log('page errors:', errors.slice(0, 12));
 await browser.close();
 process.exit(ok ? 0 : 1);

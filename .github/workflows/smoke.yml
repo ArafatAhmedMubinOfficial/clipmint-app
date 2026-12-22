@@ -50,7 +50,9 @@ jobs:
           case "${{ matrix.kind }}" in
             nsis)
               powershell -NoProfile -Command "Start-Process -Wait -FilePath '.\\${{ matrix.file }}' -ArgumentList '/S'"
-              EXE=$(ls "$LOCALAPPDATA/Programs/Clipmint/Clipmint.exe" "$PROGRAMFILES/Clipmint/Clipmint.exe" 2>/dev/null | head -1)
+              EXE=""
+              for c in "$LOCALAPPDATA/Programs/Clipmint/Clipmint.exe" "$LOCALAPPDATA/Programs/clipmint/Clipmint.exe" "$PROGRAMFILES/Clipmint/Clipmint.exe"; do [ -f "$c" ] && EXE="$c" && break; done
+              [ -n "$EXE" ] || { echo "Searching…"; find "$LOCALAPPDATA/Programs" "$PROGRAMFILES" -maxdepth 3 -iname 'Clipmint.exe' 2>/dev/null; EXE=$(find "$LOCALAPPDATA/Programs" "$PROGRAMFILES" -maxdepth 3 -iname 'Clipmint.exe' 2>/dev/null | head -1); }
               ;;
             portable) EXE="$PWD/${{ matrix.file }}" ;;
             dmg)
@@ -154,7 +156,9 @@ jobs:
     steps:
       - name: Download and unzip Clipmint-Web.zip
         shell: bash
-        run: curl -fL --retry 3 -o web.zip "$DL/Clipmint-Web.zip" && mkdir site && cd site && unzip -q ../web.zip
+        run: |
+          curl -fL --retry 3 -o web.zip "$DL/Clipmint-Web.zip" && mkdir site
+          if command -v unzip >/dev/null; then (cd site && unzip -q ../web.zip); else powershell -NoProfile -Command "Expand-Archive -Path web.zip -DestinationPath site"; fi
       - name: Start the launcher for this OS
         shell: bash
         run: |

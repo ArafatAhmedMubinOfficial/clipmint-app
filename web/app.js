@@ -1198,11 +1198,19 @@ async function exportClip(batch) {
   rec.start(500);
   S.playing = true; sfxLast = c.start; audioSetup(c); musicStart(c, c.start);
   try { await vP.play(); } catch (e) { console.warn(e); }
-  let recorded = 0, lastT = c.start;
+  let recorded = 0, lastT = c.start, moved = performance.now(), prevT = -1, stallNote = '', aborted = '';
   while (true) {
     await Promise.race([nextFrame(), wait(120)]);
     let t = vP.currentTime;
     if (t >= c.end || vP.ended) break;
+    // never hang if the browser stops or blocks playback: retry, then retry muted, then give up with a clear message
+    if (t !== prevT) { prevT = t; moved = performance.now(); }
+    else {
+      const stuck = performance.now() - moved;
+      if (stuck > 1500 && vP.paused) { try { await vP.play(); } catch {} }
+      if (stuck > 6000 && !vP.muted) { vP.muted = true; stallNote = ' (audio blocked by the browser)'; try { await vP.play(); } catch {} }
+      if (stuck > 20000) { aborted = 'Playback stopped and would not restart. Keep this tab visible and try Export again.'; break; }
+    }
     const cut = cutAt(c, t);
     if (cut) {
       vP.pause(); rec.pause();
@@ -1223,11 +1231,15 @@ async function exportClip(batch) {
   }
   vP.pause(); S.playing = false; musicStop(); brollPause(); vP.playbackRate = 1;
   rec.stop(); await stopped;
+  if (aborted) {
+    $('eExpTxt').textContent = aborted; S.exporting = false; $('eExport').disabled = false; $('eBack').disabled = false;
+    window.CM?.toast(aborted); renderAt(c.start); return null;
+  }
   const ext = mime.includes('mp4') ? 'mp4' : 'webm';
   lastBlob = new Blob(chunks, { type: mime.split(';')[0] || 'video/webm' });
   lastName = (c.title.replace(/[^\p{L}\p{N} _-]/gu, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'clip') + '.' + ext;
   $('eExpBar').style.width = '100%';
-  $('eExpTxt').textContent = `Done · ${fmt(plan.kept)} · ${(lastBlob.size / 1048576).toFixed(1)} MB ${ext.toUpperCase()}`;
+  $('eExpTxt').textContent = `Done · ${fmt(plan.kept)} · ${(lastBlob.size / 1048576).toFixed(1)} MB ${ext.toUpperCase()}${stallNote}`;
   const ov = $('eOutV'); if (ov.src) URL.revokeObjectURL(ov.src); ov.src = URL.createObjectURL(lastBlob);
   $('eOut').hidden = false; $('eSaveNote').textContent = downloads ? '' : 'Saving is not available in this view — right-click the video above and choose "Save video as".';
   $('eSave').hidden = !downloads;
