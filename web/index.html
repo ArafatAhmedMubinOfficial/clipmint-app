@@ -295,6 +295,14 @@ header nav.mainnav{margin-left:28px;gap:2px;position:relative;overflow-x:auto;sc
 .lines small{color:var(--soft);font-variant-numeric:tabular-nums;font-size:12.5px;cursor:pointer}
 .lines small:hover{color:var(--mintS)}
 .lines input{min-height:38px;padding:6px 10px;font-size:15px}
+.lines>div.on small{color:var(--mintS)}
+.lines .fixall{grid-column:2;display:flex}
+.lines .fixall button{font-size:12.5px;min-height:30px;padding:4px 10px;border-radius:999px;background:color-mix(in srgb,var(--mint) 16%,transparent);border:1px solid transparent}
+.capfix .lines{max-height:300px;overflow:auto;padding-right:4px}
+.capfix{display:grid;gap:8px}
+.capfix .sec{margin:0}
+.capfix .note{margin:0;font-size:12.5px;color:var(--soft)}
+.ctrl .edtxt{min-height:32px;padding:4px 12px;font-size:13px;white-space:nowrap;width:auto}
 .post{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:14px;white-space:pre-wrap}
 .note{font-size:13px;color:var(--soft);margin:0}
 .exp{display:grid;gap:8px}
@@ -316,7 +324,7 @@ header nav.mainnav{margin-left:28px;gap:2px;position:relative;overflow-x:auto;sc
   <div class="ebody">
     <div class="stage2">
       <div class="canvasbox"><canvas id="pv"></canvas></div>
-      <div class="ctrl"><button id="ePlay" aria-label="Play">▶</button><input type="range" id="eSeek" min="0" max="1000" value="0" aria-label="Seek"><span id="eTime">0:00 / 0:00</span></div>
+      <div class="ctrl"><button id="ePlay" aria-label="Play">▶</button><input type="range" id="eSeek" min="0" max="1000" value="0" aria-label="Seek"><span id="eTime">0:00 / 0:00</span><button id="eEditTxt" class="edtxt" title="Edit the caption on screen (or double-click the video)">✎ Edit text</button></div>
       <div class="tlwrap">
         <div class="tlbar">
           <button id="tlUndo" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>↶</button><button id="tlRedo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled>↷</button>
@@ -342,6 +350,11 @@ header nav.mainnav{margin-left:28px;gap:2px;position:relative;overflow-x:auto;sc
       <div class="tabs" role="tablist"><button class="on" data-tab="cap">Captions</button><button data-tab="elem">Elements</button><button data-tab="look">Look</button><button data-tab="fx">Effects</button><button data-tab="frame">Frame</button><button data-tab="brand">Brand</button><button data-tab="trim">Trim</button><button data-tab="post">Score &amp; AI</button><span class="ind"></span></div>
       <div data-pane="cap" class="pane">
         <div style="display:grid;gap:14px">
+          <div class="capfix">
+            <p class="sec">Fix caption words</p>
+            <p class="note">Speech recognition gets names and slang wrong sometimes. Type the right words below, or double-click a caption on the video. Enter moves to the next line.</p>
+            <div class="lines" id="eLines"></div>
+          </div>
           <div class="tpls" id="eTpls"></div>
           <div class="g2" style="grid-template-columns:1fr 1fr 1fr">
             <label>Text<input type="color" id="eFg" value="#ffffff"></label>
@@ -355,8 +368,7 @@ header nav.mainnav{margin-left:28px;gap:2px;position:relative;overflow-x:auto;sc
           <label class="chk"><input type="checkbox" id="eFill" checked>Remove filler words</label>
           <div class="g2"><label>Position<input type="range" id="ePos" min="40" max="90" value="70"></label><label>Size<input type="range" id="eSize" min="60" max="150" value="100"></label></div>
           <div class="trow"><label>Caption language<select id="eLangT"><option value="original">Original</option><option>Spanish</option><option>French</option><option>German</option><option>Portuguese</option><option>Italian</option><option>Japanese</option><option>Korean</option><option>Chinese (Simplified)</option><option>Hindi</option><option>Arabic</option></select></label><button id="eTranslate">Translate</button></div>
-          <p class="sec">Edit caption text</p>
-          <div class="lines" id="eLines"></div>
+
         </div>
       </div>
       <div data-pane="elem" class="pane" hidden>

@@ -1051,19 +1051,59 @@ function renderLines() {
   const c = S.current, box = $('eLines'); box.innerHTML = '';
   c._plan = null;
   for (const g of groupsFor(c)) {
-    const row = el('div'); const ts = el('small', '', fmt(g.s - c.start) + '.' + String(Math.floor(((g.s - c.start) % 1) * 10)));
+    const row = el('div'); row.dataset.s = g.s; row.dataset.e = g.e;
+    const ts = el('small', '', fmt(g.s - c.start) + '.' + String(Math.floor(((g.s - c.start) % 1) * 10)));
+    ts.title = 'Jump here';
     ts.onclick = async () => { stopPlay(); await seek(vP, g.s); renderAt(g.s); };
     const inp = el('input'); inp.value = g.ws.map((w) => w.w).join(' ');
-    inp.setAttribute('aria-label', 'Caption line');
-    inp.onchange = () => {
+    inp.setAttribute('aria-label', 'Caption line'); inp.spellcheck = true;
+    const orig = g.ws.map((w) => S.words[w.id]?.w ?? w.w);
+    const hint = el('div', 'fixall'); hint.hidden = true;
+    let tmr = 0;
+    const apply = () => {
       const parts = inp.value.trim().split(/\s+/).filter(Boolean);
       if (parts.length === g.ws.length) g.ws.forEach((w, i) => c.edits[w.id] = parts[i]);
       else g.ws.forEach((w, i) => c.edits[w.id] = i === 0 ? parts.join(' ') : '');
-      refresh();
+      c._plan = null; refresh();
+      // offer to fix the same mistake in the whole video
+      const prev = hint.textContent;
+      if (parts.length !== g.ws.length) { hint.innerHTML = ''; hint.hidden = true; return; }
+      for (let i = 0; i < parts.length; i++) {
+        const a = coreOf(orig[i]), b = coreOf(parts[i]);
+        if (!a || !b || a === b) continue;
+        const count = S.words.filter((w) => coreOf(w.w) === a).length;
+        if (count < 2) continue;
+        const label = `Fix “${orig[i].replace(/[.,!?;:]+$/, '')}” → “${parts[i].replace(/[.,!?;:]+$/, '')}” everywhere (${count})`;
+        if (prev === label && !hint.hidden) return;
+        hint.innerHTML = '';
+        const btn = el('button', '', label);
+        btn.onmousedown = (e) => e.preventDefault(); // keep focus so the click is not lost
+        btn.onclick = () => { const n = fixWordEverywhere(orig[i], parts[i]); hint.hidden = true; renderLines(); refresh(); toast(`Fixed ${n} times across the whole video`, 'ok'); };
+        hint.append(btn); hint.hidden = false; return;
+      }
+      hint.innerHTML = ''; hint.hidden = true;
     };
-    row.append(ts, inp); box.append(row);
+    inp.oninput = () => { clearTimeout(tmr); tmr = setTimeout(apply, 250); };
+    inp.onchange = () => { clearTimeout(tmr); apply(); pushHist?.(); };
+    inp.onfocus = async () => { row.classList.add('on'); if (!S.playing) { await seek(vP, g.s + 0.05); renderAt(g.s + 0.05); } };
+    inp.onblur = () => row.classList.remove('on');
+    inp.onkeydown = (e) => { if (e.key === 'Enter' || (e.key === 'ArrowDown' && !e.shiftKey)) { e.preventDefault(); row.nextElementSibling?.querySelector('input')?.focus(); } else if (e.key === 'ArrowUp') { e.preventDefault(); row.previousElementSibling?.querySelector('input')?.focus(); } };
+    row.append(ts, inp, hint); box.append(row);
   }
 }
+// jump to the caption line that is on screen now (double-click the video, or the Edit text button)
+function editCaptionNow() {
+  const c = S.current; if (!c) return;
+  stopPlay(); editorTab('cap');
+  const t = vP.currentTime, rows = [...$('eLines').children];
+  const row = rows.find((r) => t >= +r.dataset.s - 0.05 && t <= +r.dataset.e + 0.3) || rows.reduce((a, r) => (Math.abs(+r.dataset.s - t) < Math.abs(+a.dataset.s - t) ? r : a), rows[0]);
+  if (!row) return;
+  row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  const inp = row.querySelector('input'); setTimeout(() => { inp.focus(); inp.select(); }, 250);
+}
+pv.addEventListener('dblclick', editCaptionNow);
+window.__clipmint = { state: () => S }; // for automated tests
+$('eEditTxt').onclick = editCaptionNow;
 function renderPost() {
   const c = S.current;
   $('ePost').textContent = `${c.title}\n\n${c.caption}\n\n${c.tags.join(' ')}`;
@@ -1558,6 +1598,36 @@ $('tMake').onclick = async () => {
   toast('Clip created from your selection'); openEditor(c);
 };
 
+
+/* ---------- transcript corrections: keep segments, every clip and the saved copy in sync ---------- */
+function saveTranscriptFixes() {
+  const by = S.segments.map(() => []);
+  for (const w of S.words) if (by[w.si]) by[w.si].push(w);
+  S.segments.forEach((sg, i) => {
+    sg.words = by[i].filter((w) => w.w).map((w) => ({ w: w.w, s: w.s, e: w.e }));
+    sg.text = sg.words.map((w) => w.w).join(' ');
+  });
+  S.clips.forEach((c) => { c._plan = null; try { drawThumb(c); } catch {} });
+  if (S.file) cachePut(cacheKey(S.file), { segments: S.segments, silences: S.silences });
+}
+const coreOf = (t) => String(t || '').toLowerCase().replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
+// replace one word everywhere it appears (keeps each spot's own punctuation and capitalisation style)
+function fixWordEverywhere(from, to) {
+  const f = coreOf(from); if (!f || !to.trim()) return 0;
+  const toCore = to.trim().replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
+  let n = 0;
+  for (const w of S.words) {
+    if (coreOf(w.w) !== f) continue;
+    const m = w.w.match(/^([^\p{L}\p{N}']*)(.*?)([^\p{L}\p{N}']*)$/u);
+    const cap = m && /^\p{Lu}/u.test(m[2]) ? toCore.charAt(0).toUpperCase() + toCore.slice(1) : toCore;
+    w.w = (m ? m[1] : '') + cap + (m ? m[3] : '');
+    n++;
+  }
+  // drop per-clip edits that only repeated this fix
+  for (const c of S.clips) for (const id in c.edits) { if (coreOf(c.edits[id]) === coreOf(toCore) && coreOf(S.words[id]?.w) === coreOf(toCore)) delete c.edits[id]; }
+  saveTranscriptFixes();
+  return n;
+}
 /* ---------- find & replace across the whole transcript (brand vocabulary) ---------- */
 $('frOpen').onclick = () => { const p = $('frPanel'); p.hidden = !p.hidden; if (!p.hidden) $('frFind').focus(); };
 $('frGo').onclick = () => {
@@ -1569,8 +1639,7 @@ $('frGo').onclick = () => {
     fw.forEach((_, j) => S.words[i + j].w = j === 0 ? (rw.join(' ') + (fw.length === 1 ? trail : '')) : (j === fw.length - 1 ? trail : ''));
     n++;
   }
-  for (const sg of S.segments) sg.text = S.words.filter((w) => w.si === S.segments.indexOf(sg)).map((w) => w.w).filter(Boolean).join(' ');
-  S.clips.forEach((c) => { c._plan = null; drawThumb(c); });
+  saveTranscriptFixes();
   toast(n ? `Replaced ${n} time${n === 1 ? '' : 's'} in every clip` : 'No matches found', n ? 'ok' : 'err');
   if (n) { $('frFind').value = ''; $('frRep').value = ''; $('frPanel').hidden = true; }
 };

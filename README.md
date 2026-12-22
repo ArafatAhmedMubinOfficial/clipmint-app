@@ -31,6 +31,8 @@ All versions: [Releases page](https://github.com/bennettc1213/clipmint-app/relea
 
 ## What it does
 
+- **Fix any mis-transcribed word**: open a clip → *Captions* → type the right word, or double-click a caption on the video (✎ *Edit text*). One click fixes the same mistake in every clip, and fixes are saved.
+
 - **Finds the best moments** — transcribes the whole video, then picks standalone clips that start on a hook and end on a payoff.
 - **Virality score** — 0–99 per clip, broken into hook, flow, value and trend.
 - **Auto reframe** — face tracking keeps the speaker in a 9:16, 1:1 or 16:9 frame; two speakers switch to split screen.
