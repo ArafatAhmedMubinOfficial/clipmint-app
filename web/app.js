@@ -503,12 +503,14 @@ function getFD() {
   if (fdReady) return fdReady;
   fdReady = (async () => {
     if (!window.FaceDetection) return null;
+    // no WebGL (no GPU, blocked drivers): skip face tracking and use motion tracking instead of freezing the tab
+    try { const t = document.createElement('canvas'); if (!(t.getContext('webgl2') || t.getContext('webgl'))) { console.warn('no WebGL — using motion tracking'); return null; } } catch { return null; }
     const urls = {};
     const keys = Object.keys(await window.Packs.manifest()).filter((k) => k.startsWith('face/'));
     for (const k of keys) urls[k.slice(5)] = URL.createObjectURL(await window.Packs.loadPacked(k));
     const f = new window.FaceDetection({ locateFile: (p) => urls[p] || new URL('face/' + p, location.href).href });
     f.setOptions({ model: 'full', minDetectionConfidence: 0.5 });
-    await f.initialize();
+    await Promise.race([f.initialize(), new Promise((_, rej) => setTimeout(() => rej(new Error('face model took too long')), 20000))]);
     fd = f; return f;
   })().catch((e) => { console.warn('face detection unavailable', e); return null; });
   return fdReady;

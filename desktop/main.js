@@ -3,6 +3,10 @@ const { app, BrowserWindow, shell } = require('electron');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const SMOKE = !!process.env.CLIPMINT_SMOKE;
+// Computers without a usable GPU (VMs, some Linux setups) fall back to software WebGL instead of hanging on face tracking.
+app.commandLine.appendSwitch('enable-unsafe-swiftshader');
+if (SMOKE) { app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required'); app.commandLine.appendSwitch('no-sandbox'); }
 
 const ROOT = app.isPackaged ? path.join(process.resourcesPath, 'web') : path.join(__dirname, '..', 'web');
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json',
@@ -32,6 +36,7 @@ async function createWindow() {
   // links (API key pages, GitHub) open in the normal browser
   win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e, url) => { if (!url.startsWith(`http://127.0.0.1:${port}`)) { e.preventDefault(); shell.openExternal(url); } });
+  if (SMOKE) require('./smoke')(win);
   win.loadURL(`http://127.0.0.1:${port}/index.html`);
 }
 
