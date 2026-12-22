@@ -108,17 +108,17 @@ jobs:
   browsers:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     name: Browser · ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: 'Chrome / Edge (Chromium)', engine: chromium }
-          - { name: 'Firefox',                  engine: firefox }
-          - { name: 'Safari (WebKit)',          engine: webkit }
-          - { name: 'iPhone 14 (Safari)',       engine: webkit,   device: 'iPhone 14' }
-          - { name: 'Android Pixel 7 (Chrome)', engine: chromium, device: 'Pixel 7' }
+          - { name: 'Chrome / Edge (Chromium)', engine: chromium, os: ubuntu-latest }
+          - { name: 'Firefox',                  engine: firefox,  os: ubuntu-latest }
+          - { name: 'Safari (WebKit, macOS)',   engine: webkit,   os: macos-latest }
+          - { name: 'iPhone 14 (WebKit)',       engine: webkit,   os: macos-latest, device: 'iPhone 14' }
+          - { name: 'Android Pixel 7 (Chrome)', engine: chromium, os: ubuntu-latest, device: 'Pixel 7' }
     steps:
       - uses: actions/checkout@v4
         with: { sparse-checkout: tests }
@@ -134,7 +134,7 @@ jobs:
       - name: Install browser
         run: |
           npm init -y >/dev/null && npm i -s playwright@1
-          npx playwright install --with-deps ${{ matrix.engine }}
+          if [ "$RUNNER_OS" = "Linux" ]; then npx playwright install --with-deps ${{ matrix.engine }}; else npx playwright install ${{ matrix.engine }}; fi
       - name: Load video, transcribe, find clips, export
         run: node tests/web-smoke.mjs http://localhost:8080/index.html ${{ matrix.engine }} "${{ matrix.device }}"
       - if: always()

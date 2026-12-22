@@ -1184,7 +1184,7 @@ async function exportClip(batch) {
   const rc = document.createElement('canvas');
   [rc.width, rc.height] = c.o.aspect === '9:16' ? [1080, 1920] : c.o.aspect === '1:1' ? [1080, 1080] : [1920, 1080];
   const rctx = rc.getContext('2d');
-  ensureAudio(); try { await audioCtx?.resume(); } catch {}
+  ensureAudio(); try { await Promise.race([audioCtx?.resume(), wait(1500)]); } catch {}
   const stream = rc.captureStream(30);
   audioDest?.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
   const types = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
@@ -1197,7 +1197,7 @@ async function exportClip(batch) {
   drawFrame(rctx, vP, c, c.start, rc.width, rc.height);
   rec.start(500);
   S.playing = true; sfxLast = c.start; audioSetup(c); musicStart(c, c.start);
-  try { await vP.play(); } catch (e) { console.warn(e); }
+  try { await Promise.race([vP.play(), wait(1500)]); } catch (e) { console.warn(e); }
   let recorded = 0, lastT = c.start, moved = performance.now(), prevT = -1, stallNote = '', aborted = '';
   while (true) {
     await Promise.race([nextFrame(), wait(120)]);
@@ -1207,8 +1207,8 @@ async function exportClip(batch) {
     if (t !== prevT) { prevT = t; moved = performance.now(); }
     else {
       const stuck = performance.now() - moved;
-      if (stuck > 1500 && vP.paused) { try { await vP.play(); } catch {} }
-      if (stuck > 6000 && !vP.muted) { vP.muted = true; stallNote = ' (audio blocked by the browser)'; try { await vP.play(); } catch {} }
+      if (stuck > 1500 && vP.paused) { try { await Promise.race([vP.play(), wait(1500)]); } catch {} }
+      if (stuck > 6000 && !vP.muted) { vP.muted = true; stallNote = ' (audio blocked by the browser)'; try { await Promise.race([vP.play(), wait(1500)]); } catch {} }
       if (stuck > 20000) { aborted = 'Playback stopped and would not restart. Keep this tab visible and try Export again.'; break; }
     }
     const cut = cutAt(c, t);
@@ -1218,7 +1218,7 @@ async function exportClip(batch) {
       t = vP.currentTime; sfxLast = t; lastT = t;
       if (t >= c.end) break;
       drawFrame(rctx, vP, c, t, rc.width, rc.height);
-      rec.resume(); try { await vP.play(); } catch {}
+      rec.resume(); try { await Promise.race([vP.play(), wait(1500)]); } catch {}
       continue;
     }
     recorded = srcToOut(c, t); lastT = t;
