@@ -33,6 +33,7 @@ jobs:
           - { name: 'Linux x64 · AppImage',      os: ubuntu-latest,    file: Clipmint-Linux-x64.AppImage,   kind: appimage }
           - { name: 'Linux x64 · .deb',          os: ubuntu-latest,    file: Clipmint-Linux-x64.deb,        kind: deb }
           - { name: 'Linux ARM64 · AppImage',    os: ubuntu-24.04-arm, file: Clipmint-Linux-arm64.AppImage, kind: appimage }
+          - { name: 'Linux x64 · AppImage · 2-hour video', os: ubuntu-latest, file: Clipmint-Linux-x64.AppImage, kind: appimage, long: true }
     steps:
       - uses: actions/checkout@v4
         with: { sparse-checkout: tests }
@@ -77,10 +78,17 @@ jobs:
           echo "Installed: $EXE"
           echo "exe=$EXE" >> "$GITHUB_OUTPUT"
 
+      - name: Make a 2-hour test video (speech, then silence)
+        if: matrix.long
+        shell: bash
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          ffmpeg -v error -y -i tests/fixture.mp4 -f lavfi -i color=c=0x335577:s=320x180:r=10 -filter_complex "[0:a]apad=whole_dur=7200[a]" -map 1:v -map "[a]" -t 7200 -c:v libx264 -preset ultrafast -tune stillimage -c:a aac -b:a 96k -ar 48000 -ac 2 -movflags +faststart tests/long.mp4
+          ls -la tests/long.mp4
       - name: Run a full clip job inside the app
         shell: bash
         env:
-          CLIPMINT_SMOKE: ${{ github.workspace }}/tests/fixture.mp4
+          CLIPMINT_SMOKE: ${{ github.workspace }}/tests/${{ matrix.long && 'long.mp4' || 'fixture.mp4' }}
           CLIPMINT_SMOKE_OUT: ${{ runner.temp }}/smoke-result.json
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
@@ -119,6 +127,7 @@ jobs:
           - { name: 'Safari (WebKit, macOS)',   engine: webkit,   os: macos-latest }
           - { name: 'iPhone 14 (WebKit)',       engine: webkit,   os: macos-latest, device: 'iPhone 14' }
           - { name: 'Android Pixel 7 (Chrome)', engine: chromium, os: ubuntu-latest, device: 'Pixel 7' }
+          - { name: 'Chrome · 2-hour video',    engine: chromium, os: ubuntu-latest, long: true }
     steps:
       - uses: actions/checkout@v4
         with: { sparse-checkout: tests }
@@ -135,8 +144,15 @@ jobs:
         run: |
           npm init -y >/dev/null && npm i -s playwright@1
           if [ "$RUNNER_OS" = "Linux" ]; then npx playwright install --with-deps ${{ matrix.engine }}; else npx playwright install ${{ matrix.engine }}; fi
+      - name: Make a 2-hour test video (speech, then silence)
+        if: matrix.long
+        shell: bash
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          ffmpeg -v error -y -i tests/fixture.mp4 -f lavfi -i color=c=0x335577:s=320x180:r=10 -filter_complex "[0:a]apad=whole_dur=7200[a]" -map 1:v -map "[a]" -t 7200 -c:v libx264 -preset ultrafast -tune stillimage -c:a aac -b:a 96k -ar 48000 -ac 2 -movflags +faststart tests/long.mp4
+          ls -la tests/long.mp4
       - name: Load video, transcribe, find clips, export
-        run: node tests/web-smoke.mjs http://localhost:8080/index.html ${{ matrix.engine }} "${{ matrix.device }}"
+        run: CLIPMINT_VIDEO=tests/${{ matrix.long && 'long.mp4' || 'fixture.mp4' }} node tests/web-smoke.mjs http://localhost:8080/index.html ${{ matrix.engine }} "${{ matrix.device }}"
       - if: always()
         uses: actions/upload-artifact@v4
         with:

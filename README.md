@@ -69,6 +69,8 @@ Transcription, face tracking, editing and rendering all run on your device. Your
 
 - A recent Chrome, Edge, Firefox, Safari, Brave, Arc or Opera (2023 or newer). Chrome and Edge give the smoothest export.
 - 8 GB of RAM recommended for videos over an hour.
+- **Long videos (Twitch VODs, podcasts, 2+ hours, multi-GB):** use **MP4 or MOV**. Clipmint reads the audio a few MB at a time, so file size doesn't matter. Transcribing takes a while (roughly 10–30 min for 2 hours depending on your computer; the desktop app is fastest) and is saved, so re-opening the same file is instant.
+- **MKV, FLV or TS recordings** over 1.2 GB: convert to MP4 first without re-encoding — in OBS use *File → Remux Recordings*, or run `ffmpeg -i in.mkv -c copy out.mp4`.
 - Export runs in real time: a 60-second clip takes about 60 seconds. Keep the tab visible while it renders.
 
 ## Build from source

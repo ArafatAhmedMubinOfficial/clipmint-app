@@ -2,7 +2,7 @@
 import { chromium, firefox, webkit, devices } from 'playwright';
 import path from 'node:path';
 const [url, engine = 'chromium', device] = process.argv.slice(2);
-const video = path.resolve('tests/fixture.mp4');
+const video = path.resolve(process.env.CLIPMINT_VIDEO || 'tests/fixture.mp4');
 const t0 = Date.now(), T = () => ((Date.now() - t0) / 1000).toFixed(1) + 's';
 const browser = await { chromium, firefox, webkit }[engine].launch(engine === 'chromium' ? { args: ['--autoplay-policy=no-user-gesture-required'] } : {});
 const ctx = await browser.newContext(device ? { ...devices[device] } : { viewport: { width: 1400, height: 900 } });

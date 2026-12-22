@@ -258,7 +258,19 @@ function loadMedia() {
 }
 
 async function decodeAudio(file) {
-  const buf = await file.arrayBuffer();
+  const GB = 1073741824, big = file.size > 350 * 1048576 || (S.duration || 0) > 1200;
+  const mp4 = window.LongAudio && await LongAudio.isMp4(file).catch(() => false);
+  if (big && mp4) {
+    try { return await LongAudio.decode(file, (p) => stage('audio', 'on', `reading audio ${Math.round(p * 100)}%`)); }
+    catch (e) {
+      if (/no audio track/.test(e.message)) throw e;
+      console.warn('long-audio reader:', e);
+      if (e.message === 'fragmented' && file.size > 1.2 * GB) throw new Error('This MP4 is a fragmented recording (common with OBS), which is too large to read in one go. In OBS use File → Remux Recordings, or run: ffmpeg -i in.mp4 -c copy out.mp4 — then upload the new file.');
+    }
+  }
+  if (file.size > 1.2 * GB) throw new Error(`This file is ${(file.size / GB).toFixed(1)} GB. Files this large need to be MP4 or MOV. If it is MKV, FLV or TS, convert it without re-encoding: in OBS use File → Remux Recordings, or run: ffmpeg -i in.mkv -c copy out.mp4`);
+  let buf;
+  try { buf = await file.arrayBuffer(); } catch { throw new Error('Not enough memory to read this file. Try an MP4 version of it.'); }
   const ac = new OfflineAudioContext(1, 1, 16000);
   let ab;
   try { ab = await ac.decodeAudioData(buf); } catch { throw new Error('Could not read the audio track. Try an MP4 with AAC audio.'); }
@@ -312,7 +324,7 @@ function lengthRange() {
 function wantedCount() {
   const v = $('count').value;
   if (v !== 'auto') return +v;
-  return clamp(Math.round(S.duration / 240) + 3, 3, 15);
+  return clamp(Math.round(S.duration / 240) + 3, 3, 30);
 }
 
 async function aiClips() {
