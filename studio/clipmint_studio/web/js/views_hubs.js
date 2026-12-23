@@ -327,7 +327,7 @@ export function renderSettingsView(State, ctx) {
             <h3>Google Colab CLI (${esc(colabSt.version || "not found")})</h3>
             <span class="tag ${colabSt.authenticated ? "mint" : "amber"}">${colabSt.authenticated ? "Authenticated" : "Sign-in needed"}</span>
           </div>
-          <p class="muted">${colabSt.authenticated ? `Active sessions: ${(colabSt.sessions || []).join(", ") || "none"}` : esc(colabSt.reason || "Run `colab sessions` once to authenticate.")}</p>
+          <p class="muted">${colabSt.authenticated ? `Signed in via <strong>${esc((colabSt.auth_mode || col.auth_mode).toUpperCase())}</strong>${colabSt.email ? ` (${esc(colabSt.email)})` : ""} · Active sessions: ${(colabSt.sessions || []).join(", ") || "none"}` : esc(colabSt.reason || "Run `colab --auth=adc sessions` once to authenticate.")}</p>
           <div class="grid-2">
             <label class="field">Auth mode<select id="coAuth"><option value="oauth2" ${col.auth_mode === "oauth2" ? "selected" : ""}>oauth2</option><option value="adc" ${col.auth_mode === "adc" ? "selected" : ""}>adc (headless)</option></select></label>
             <label class="field">Accelerator<select id="coAcc"><option ${col.accelerator === "T4" ? "selected" : ""}>T4</option><option ${col.accelerator === "L4" ? "selected" : ""}>L4</option><option ${col.accelerator === "A100" ? "selected" : ""}>A100</option><option ${col.accelerator === "CPU" ? "selected" : ""}>CPU</option></select></label>

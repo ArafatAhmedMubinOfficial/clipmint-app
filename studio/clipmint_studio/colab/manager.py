@@ -40,14 +40,70 @@ class ColabManager:
     def colab_bin(self) -> Optional[str]:
         return shutil.which("colab") or (str(Path.home() / ".local/bin/colab") if (Path.home() / ".local/bin/colab").exists() else None)
 
-    def _base_cmd(self, cfg: ColabConfig) -> list[str]:
+    def _base_cmd(self, cfg: ColabConfig, auth_mode: Optional[str] = None) -> list[str]:
         b = self.colab_bin()
         if not b:
             raise RuntimeError("`colab` CLI not found. Install with: uv tool install google-colab-cli")
-        cmd = [b, f"--auth={cfg.auth_mode}"]
+        mode = auth_mode or cfg.auth_mode
+        cmd = [b, f"--auth={mode}"]
         if cfg.public_api:
             cmd.append("--public-api")
         return cmd
+
+    def _probe_one_mode(self, cfg: ColabConfig, mode: str) -> tuple[bool, list[str], str]:
+        try:
+            sp = subprocess.run(
+                self._base_cmd(cfg, auth_mode=mode) + ["sessions"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                timeout=12,
+            )
+            out = (sp.stdout or "").strip()
+        except subprocess.TimeoutExpired:
+            return False, [], "Colab CLI timed out waiting for authentication."
+        except Exception as e:
+            return False, [], str(e)
+
+        needs_auth = any(
+            tok in out.lower()
+            for tok in (
+                "to authorize colab-cli",
+                "enter the authorization code",
+                "accounts.google.com/o/oauth2",
+                "401",
+                "invalid_grant",
+                "could not automatically determine credentials",
+                "aborted.",
+            )
+        )
+        if needs_auth or sp.returncode != 0:
+            return False, [], out[:400]
+
+        sessions = [
+            ln.strip()
+            for ln in out.splitlines()
+            if ln.strip() and not ln.startswith("Warning:") and "no active sessions" not in ln.lower()
+        ]
+        return True, sessions, ""
+
+    def _whoami_email(self, cfg: ColabConfig, mode: str) -> str:
+        try:
+            wp = subprocess.run(
+                self._base_cmd(cfg, auth_mode=mode) + ["whoami"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            for ln in (wp.stdout or "").splitlines():
+                if ln.strip().lower().startswith("email:"):
+                    return ln.split(":", 1)[1].strip()
+        except Exception:
+            pass
+        return ""
 
     def probe_status(self, cfg: Optional[ColabConfig] = None) -> dict[str, Any]:
         cfg = cfg or load_settings().colab
@@ -57,9 +113,10 @@ class ColabManager:
                 "installed": False,
                 "version": "",
                 "authenticated": False,
+                "auth_mode": cfg.auth_mode,
                 "sessions": [],
                 "reason": "`colab` CLI is not installed.",
-                "auth_commands": ["uv tool install google-colab-cli", "colab sessions"],
+                "auth_commands": ["uv tool install google-colab-cli", "colab --auth=adc sessions"],
             }
 
         ver = ""
@@ -69,61 +126,38 @@ class ColabManager:
         except Exception:
             pass
 
-        # Non-blocking auth check with stdin=DEVNULL so OAuth consent flow exits cleanly instead of hanging
-        try:
-            sp = subprocess.run(
-                self._base_cmd(cfg) + ["sessions"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                timeout=10,
-            )
-            out = (sp.stdout or "").strip()
-        except subprocess.TimeoutExpired:
-            return {
-                "installed": True,
-                "version": ver,
-                "authenticated": False,
-                "sessions": [],
-                "reason": "Colab CLI timed out waiting for authentication.",
-                "auth_commands": self._auth_help_commands(cfg),
-            }
-        except Exception as e:
-            return {
-                "installed": True,
-                "version": ver,
-                "authenticated": False,
-                "sessions": [],
-                "reason": str(e),
-                "auth_commands": self._auth_help_commands(cfg),
-            }
+        # Try configured auth mode first, then automatically fall back to the other mode
+        # (on headless Linux without a desktop keyring, ADC works even when oauth2 cannot store tokens).
+        modes_to_try = [cfg.auth_mode, "adc" if cfg.auth_mode == "oauth2" else "oauth2"]
+        last_err = ""
+        for mode in modes_to_try:
+            ok, sessions, err = self._probe_one_mode(cfg, mode)
+            if ok:
+                email = self._whoami_email(cfg, mode)
+                return {
+                    "installed": True,
+                    "version": ver,
+                    "authenticated": True,
+                    "auth_mode": mode,
+                    "email": email,
+                    "sessions": sessions,
+                    "active_session": self._active_session or cfg.session_name,
+                    "accelerator": cfg.accelerator,
+                    "reason": "",
+                    "auth_commands": [],
+                }
+            last_err = err
 
-        needs_auth = any(
-            tok in out.lower()
-            for tok in ("to authorize colab-cli", "enter the authorization code", "accounts.google.com/o/oauth2", "401", "invalid_grant", "could not automatically determine credentials")
-        )
-        if needs_auth or sp.returncode != 0:
-            return {
-                "installed": True,
-                "version": ver,
-                "authenticated": False,
-                "sessions": [],
-                "reason": "Google Colab CLI needs one-time sign-in in your terminal (keyring/ADC).",
-                "raw_hint": out[:400],
-                "auth_commands": self._auth_help_commands(cfg),
-            }
-
-        sessions = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("Warning:")]
         return {
             "installed": True,
             "version": ver,
-            "authenticated": True,
-            "sessions": sessions,
-            "active_session": self._active_session or cfg.session_name,
-            "accelerator": cfg.accelerator,
-            "reason": "",
-            "auth_commands": [],
+            "authenticated": False,
+            "auth_mode": cfg.auth_mode,
+            "email": "",
+            "sessions": [],
+            "reason": "Google Colab CLI needs one-time sign-in (prefer ADC on Linux without a desktop keyring).",
+            "raw_hint": last_err,
+            "auth_commands": self._auth_help_commands(cfg),
         }
 
     def _auth_help_commands(self, cfg: ColabConfig) -> list[str]:
@@ -263,6 +297,8 @@ class ColabManager:
         status = self.probe_status(cfg)
         if not status["authenticated"]:
             raise ColabAuthRequiredError(status["reason"] or "Google Colab CLI is not signed in.")
+        if status.get("auth_mode") and status["auth_mode"] != cfg.auth_mode:
+            cfg = cfg.model_copy(update={"auth_mode": status["auth_mode"]})
 
         local_out_dir.mkdir(parents=True, exist_ok=True)
         work_tmp = local_out_dir / ".colab_tmp"
@@ -290,20 +326,22 @@ class ColabManager:
                 timeout=120,
             )
 
-            # Upload local source video only if not downloading from URL on Colab
+            # Upload local source video directly to /content/ (guaranteed to exist on fresh VMs)
             if local_source_path and local_source_path.exists() and not job_spec.get("source_url"):
-                remote_src = f"/content/clipmint_work/{local_source_path.name}"
+                remote_src = f"/content/{local_source_path.name}"
                 if progress_cb:
                     sz = local_source_path.stat().st_size / (1024 * 1024)
                     progress_cb(f"Uploading source media ({sz:.1f} MB) to Colab {cfg.accelerator}…", 0.18, {"stage": "upload"})
-                subprocess.run(
+                up = subprocess.run(
                     self._base_cmd(cfg) + ["upload", "-s", sname, str(local_source_path), remote_src],
-                    check=True,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
+                    text=True,
                     timeout=900,
                 )
+                if up.returncode != 0:
+                    raise RuntimeError(f"Colab upload failed: {(up.stdout or '').strip()[-400:]}")
 
             bootstrap_py = work_tmp / "run_remote.py"
             bootstrap_py.write_text(

@@ -105,9 +105,12 @@ def run_job(spec_path: str) -> None:
                 progress_cb=lambda m, p: emit(m, 0.18 + p * 0.22, stage="download"),
             )
         else:
-            src_path = WORK_DIR / str(spec["source_filename"])
+            fname = str(spec["source_filename"])
+            src_path = Path("/content") / fname
             if not src_path.exists():
-                raise FileNotFoundError(f"Uploaded source file missing on Colab VM: {src_path}")
+                src_path = WORK_DIR / fname
+            if not src_path.exists():
+                raise FileNotFoundError(f"Uploaded source file missing on Colab VM: {fname}")
 
         info = probe_media(src_path)
         result_payload: dict[str, Any] = {"caps": caps, "media": info.model_dump()}

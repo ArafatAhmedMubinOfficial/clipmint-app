@@ -47,7 +47,7 @@ class AntigravityConfig(BaseModel):
 
 class ColabConfig(BaseModel):
     enabled: bool = True
-    auth_mode: Literal["oauth2", "adc"] = "oauth2"
+    auth_mode: Literal["oauth2", "adc"] = "adc"
     session_name: str = "clipmint-t4"
     accelerator: Literal["T4", "L4", "A100", "CPU"] = "T4"
     high_mem: bool = False
