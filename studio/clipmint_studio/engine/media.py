@@ -120,11 +120,15 @@ def download_video(
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
     pct_re = re.compile(r"(\d+(?:\.\d+)?)%")
     assert proc.stdout is not None
+    last_pct = -10.0
     for line in proc.stdout:
         if progress_cb:
             m = pct_re.search(line)
             if m:
-                progress_cb(line.strip()[:120], min(1.0, float(m.group(1)) / 100.0))
+                val = float(m.group(1))
+                if val - last_pct >= 5.0 or val >= 100.0:
+                    last_pct = val
+                    progress_cb(line.strip()[:120], min(1.0, val / 100.0))
     rc = proc.wait(timeout=1800)
     if rc != 0:
         raise RuntimeError(f"yt-dlp exited with code {rc}")

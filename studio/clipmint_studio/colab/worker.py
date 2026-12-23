@@ -94,16 +94,32 @@ def run_job(spec_path: str) -> None:
             data={"caps": caps},
         )
 
-        # Acquire source media (datacenter yt-dlp download OR uploaded file)
+        # Acquire source media (datacenter yt-dlp download with warm-VM cache, OR uploaded file)
         src_path: Path
         if spec.get("source_url"):
-            emit(f"Downloading source on Colab datacenter network ({spec['source_url'][:60]}…)…", 0.18, stage="download")
-            src_path = download_video(
-                spec["source_url"],
-                WORK_DIR / "downloads",
-                quality=spec.get("download_quality", "best"),
-                progress_cb=lambda m, p: emit(m, 0.18 + p * 0.22, stage="download"),
-            )
+            dl_dir = WORK_DIR / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            url_map_file = dl_dir / ".url_cache.json"
+            url_cache: dict[str, str] = {}
+            if url_map_file.exists():
+                try:
+                    url_cache = json.loads(url_map_file.read_text(encoding="utf-8"))
+                except Exception:
+                    url_cache = {}
+            cached = url_cache.get(spec["source_url"])
+            if cached and Path(cached).exists():
+                src_path = Path(cached)
+                emit(f"Reusing cached source on Colab VM: {src_path.name}", 0.25, stage="download")
+            else:
+                emit(f"Downloading source on Colab datacenter network ({spec['source_url'][:60]}…)…", 0.18, stage="download")
+                src_path = download_video(
+                    spec["source_url"],
+                    dl_dir,
+                    quality=spec.get("download_quality", "best"),
+                    progress_cb=lambda m, p: emit(m, 0.18 + p * 0.22, stage="download"),
+                )
+                url_cache[spec["source_url"]] = str(src_path)
+                url_map_file.write_text(json.dumps(url_cache), encoding="utf-8")
         else:
             fname = str(spec["source_filename"])
             src_path = Path("/content") / fname

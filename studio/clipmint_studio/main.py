@@ -500,11 +500,16 @@ async def api_create_and_analyze(req: CreateProjectReq) -> dict[str, Any]:
                 proj.detected_language = remote_res.get("detected_language")
                 proj.energy_curve = remote_res.get("energy_curve", [])
                 proj.silences = [tuple(x) for x in remote_res.get("silences", [])]
-                if remote_res.get("media") and not proj.media.duration:
+                if remote_res.get("media"):
                     rm = remote_res["media"]
-                    proj.media.duration = rm.get("duration", 0.0)
-                    proj.media.width = rm.get("width", 1280)
-                    proj.media.height = rm.get("height", 720)
+                    if not proj.media.duration:
+                        proj.media.duration = rm.get("duration", 0.0)
+                    proj.media.width = rm.get("width", proj.media.width)
+                    proj.media.height = rm.get("height", proj.media.height)
+                    if (not req.name or proj.name == "New Video") and rm.get("title"):
+                        proj.name = rm["title"]
+                        proj.media.title = rm["title"]
+                        proj.media.filename = rm.get("filename", proj.media.filename)
             else:
                 if not proj.media.path or not Path(proj.media.path).exists():
                     raise RuntimeError("No local video file or URL available.")

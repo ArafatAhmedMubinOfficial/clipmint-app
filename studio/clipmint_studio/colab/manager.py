@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional
 from ..config import ColabConfig, load_settings
 
 MARKER = "@@CLIPMINT@@"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 ROOT_PKG_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -257,14 +258,17 @@ class ColabManager:
         last_result: dict[str, Any] = {}
         tail: list[str] = []
         assert proc.stdout is not None
+        last_error_msg = ""
         for raw_line in proc.stdout:
-            line = raw_line.rstrip()
+            line = ANSI_RE.sub("", raw_line).rstrip()
             if MARKER in line:
                 payload_s = line.split(MARKER, 1)[1].strip()
                 try:
                     evt = json.loads(payload_s)
                     if evt.get("type") == "result":
                         last_result = evt.get("data", {})
+                    elif evt.get("type") == "error":
+                        last_error_msg = str(evt.get("message", "")).splitlines()[0]
                     if progress_cb:
                         progress_cb(str(evt.get("message", "")), float(evt.get("progress", 0.0)), evt)
                     continue
@@ -281,7 +285,8 @@ class ColabManager:
                     progress_cb(line[:180], -1.0, {"type": "log"})
         rc = proc.wait(timeout=timeout)
         if rc != 0:
-            raise RuntimeError(f"Colab remote job failed (exit {rc}): {' | '.join(tail[-6:])}")
+            summary = last_error_msg or " | ".join(l for l in tail[-6:] if l.strip())
+            raise RuntimeError(f"Colab remote job failed (exit {rc}): {summary[:500]}")
         return last_result
 
     def execute_remote_job(
@@ -349,12 +354,16 @@ class ColabManager:
                 "os.makedirs('/content/clipmint_work/code', exist_ok=True)\n"
                 "with zipfile.ZipFile('/content/clipmint_bundle.zip') as zf:\n"
                 "    zf.extractall('/content/clipmint_work/code')\n"
-                "sys.path.insert(0, '/content/clipmint_work/code')\n"
+                "for _k in list(sys.modules):\n"
+                "    if _k == 'worker' or _k.startswith('clipmint_studio'):\n"
+                "        del sys.modules[_k]\n"
+                "if '/content/clipmint_work/code' not in sys.path:\n"
+                "    sys.path.insert(0, '/content/clipmint_work/code')\n"
                 "import worker\n"
                 "worker.run_job('/content/clipmint_work/code/job_spec.json')\n",
                 encoding="utf-8",
             )
-            exec_cmd = self._base_cmd(cfg) + ["exec", "-s", sname, "-f", str(bootstrap_py)]
+            exec_cmd = self._base_cmd(cfg) + ["exec", "-s", sname, "--timeout", "600", "-f", str(bootstrap_py)]
             result = self._stream_exec_script(exec_cmd, progress_cb=progress_cb)
             self._touch_activity(cfg)
 

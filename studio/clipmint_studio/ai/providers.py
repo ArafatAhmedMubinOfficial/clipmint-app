@@ -135,7 +135,9 @@ def _call_antigravity(prompt: str, settings: AppSettings) -> str:
     if mode in ("auto", "cli") and st["cli_available"]:
         return _call_antigravity_cli(prompt, settings)
     if mode in ("auto", "sdk") and st["sdk_available"]:
-        return asyncio.run(_call_antigravity_sdk_async(prompt, settings))
+        if not os.environ.get("GEMINI_API_KEY") and not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+            raise RuntimeError("Antigravity SDK needs GEMINI_API_KEY or GCP credentials; falling back or use Handoff mode.")
+        return asyncio.run(asyncio.wait_for(_call_antigravity_sdk_async(prompt, settings), timeout=45.0))
     raise RuntimeError("Neither `agy` CLI nor `google-antigravity` Python SDK is available. Use Handoff mode or configure an API provider.")
 
 
