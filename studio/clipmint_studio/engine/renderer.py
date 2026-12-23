@@ -383,6 +383,12 @@ def render_clip(
     base_mp4 = work_dir / "base.mp4"
     has_audio = info.has_audio
 
+    # Fast input seek around the clip window so rendering clips at 48:00 of a 1-hour VOD is instant
+    min_src = min(p["src_start"] for p in pieces)
+    max_src = max(p["src_end"] for p in pieces)
+    seek_base = max(0.0, min_src - 2.0) if min_src > 4.0 else 0.0
+    seek_end = min(info.duration, max_src + 2.0) if info.duration > 0 else max_src + 2.0
+
     def _build_atempo_chain(spd: float) -> str:
         factors = []
         s = max(0.25, min(4.0, spd))
@@ -398,7 +404,9 @@ def render_clip(
     fc_parts: list[str] = []
     concat_inputs: list[str] = []
     for i, p in enumerate(pieces):
-        ss, ee, spd, vol = p["src_start"], p["src_end"], p["speed"], p["volume"]
+        ss = max(0.0, p["src_start"] - seek_base)
+        ee = max(ss + 0.05, p["src_end"] - seek_base)
+        spd, vol = p["speed"], p["volume"]
         fc_parts.append(
             f"[0:v]trim=start={ss:.3f}:end={ee:.3f},setpts=(PTS-STARTPTS)/{spd:.4f},fps={target_fps}[v{i}]"
         )
@@ -602,23 +610,42 @@ def render_clip(
     out_mp4 = out_dir / f"{clip.id}.mp4"
     target_mp4 = base_mp4 if (final_a_label and clip.audio.loudness != "off" and nvenc.two_pass_loudnorm and caps.get("loudnorm")) else out_mp4
 
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning"]
-    if use_nvenc and nvenc.hwaccel_decode and caps.get("cuda_hwaccel"):
-        cmd += ["-hwaccel", "cuda"]
-    cmd += ["-i", str(src)]
-    cmd += extra_inputs
-    cmd += ["-filter_complex", ";".join(fc_parts)]
-    cmd += ["-map", "[v_out]"]
-    if final_a_label:
-        cmd += ["-map", f"[{final_a_label}]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
-    else:
-        cmd += ["-an"]
-    cmd += v_enc_args + ["-movflags", "+faststart", str(target_mp4)]
+    # Tesla T4 (Turing) has no hardware AV1 decoder — only enable CUDA decode for supported codecs
+    hw_decode_codecs = {"h264", "hevc", "vp9", "mpeg2video", "mpeg4", "vp8"}
+    try_hw_decode = (
+        use_nvenc
+        and nvenc.hwaccel_decode
+        and caps.get("cuda_hwaccel")
+        and (info.codec or "").lower() in hw_decode_codecs
+    )
+
+    def _build_cmd(with_hw_decode: bool) -> list[str]:
+        c = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "warning"]
+        if with_hw_decode:
+            c += ["-hwaccel", "cuda"]
+        if seek_base > 0.0:
+            c += ["-ss", f"{seek_base:.3f}"]
+        if seek_end > seek_base + 0.5:
+            c += ["-to", f"{seek_end:.3f}"]
+        c += ["-i", str(src)]
+        c += extra_inputs
+        c += ["-filter_complex", ";".join(fc_parts)]
+        c += ["-map", "[v_out]"]
+        if final_a_label:
+            c += ["-map", f"[{final_a_label}]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+        else:
+            c += ["-an"]
+        c += v_enc_args + ["-movflags", "+faststart", str(target_mp4)]
+        return c
 
     if progress_cb:
-        progress_cb(f"Encoding with {encoder_label}…", 0.35)
+        progress_cb(f"Encoding with {encoder_label} ({'CUDA' if try_hw_decode else 'SW'} decode of {info.codec or 'video'})…", 0.35)
 
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=1800)
+    proc = subprocess.run(_build_cmd(try_hw_decode), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=1800)
+    if proc.returncode != 0 and try_hw_decode:
+        if progress_cb:
+            progress_cb("Retrying with software decode + GPU NVENC encode…", 0.40)
+        proc = subprocess.run(_build_cmd(False), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=1800)
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg render failed ({encoder_label}): {(proc.stdout or '')[-1200:]}")
 

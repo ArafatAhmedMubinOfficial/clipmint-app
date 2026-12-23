@@ -106,9 +106,9 @@ def download_video(
         raise RuntimeError("yt-dlp is not installed.")
     out_dir.mkdir(parents=True, exist_ok=True)
     fmt_map = {
-        "best": "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4][height<=1080]/bv*+ba/b",
-        "1440p": "bv*[height<=1440]+ba/b[height<=1440]/b",
-        "720p": "bv*[height<=720]+ba/b[height<=720]/b",
+        "best": "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]/bv*[vcodec^=vp9][height<=1080]+ba/bv*[ext=mp4][height<=1080]+ba[ext=m4a]/bv*+ba/b",
+        "1440p": "bv*[vcodec^=avc1][height<=1440]+ba/b[height<=1440]/bv*[height<=1440]+ba/b[height<=1440]/b",
+        "720p": "bv*[vcodec^=avc1][height<=720]+ba/b[height<=720]/bv*[height<=720]+ba/b[height<=720]/b",
         "source": "bv*+ba/b",
     }
     fmt = fmt_map.get(quality, fmt_map["best"])
