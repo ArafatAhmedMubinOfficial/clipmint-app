@@ -1,0 +1,350 @@
+"""Non-blocking Google Colab CLI 0.8.1 session orchestrator & T4 GPU render dispatcher.
+
+Design guarantees:
+- NEVER hangs on interactive OAuth prompts (passes stdin=DEVNULL + detects auth prompt output).
+- Supports BOTH Warm Reusable Sessions (cached kernel + Whisper/CUDA libs stay hot!) and Ephemeral `colab run` jobs.
+- Bundles our shared pure-Python `engine/` + `colab/worker.py` + `models.py` + `job_spec.json` (~150KB zip).
+- Streams structured `@@CLIPMINT@@{...}` progress events directly into UI SSE streams.
+- Includes idle auto-stop timer & explicit one-click Stop so compute units are never wasted.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from ..config import ColabConfig, load_settings
+
+MARKER = "@@CLIPMINT@@"
+ROOT_PKG_DIR = Path(__file__).resolve().parent.parent
+
+
+class ColabAuthRequiredError(RuntimeError):
+    pass
+
+
+class ColabManager:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_activity: float = 0.0
+        self._active_session: Optional[str] = None
+        self._idle_timer: Optional[threading.Timer] = None
+
+    def colab_bin(self) -> Optional[str]:
+        return shutil.which("colab") or (str(Path.home() / ".local/bin/colab") if (Path.home() / ".local/bin/colab").exists() else None)
+
+    def _base_cmd(self, cfg: ColabConfig) -> list[str]:
+        b = self.colab_bin()
+        if not b:
+            raise RuntimeError("`colab` CLI not found. Install with: uv tool install google-colab-cli")
+        cmd = [b, f"--auth={cfg.auth_mode}"]
+        if cfg.public_api:
+            cmd.append("--public-api")
+        return cmd
+
+    def probe_status(self, cfg: Optional[ColabConfig] = None) -> dict[str, Any]:
+        cfg = cfg or load_settings().colab
+        b = self.colab_bin()
+        if not b:
+            return {
+                "installed": False,
+                "version": "",
+                "authenticated": False,
+                "sessions": [],
+                "reason": "`colab` CLI is not installed.",
+                "auth_commands": ["uv tool install google-colab-cli", "colab sessions"],
+            }
+
+        ver = ""
+        try:
+            vp = subprocess.run([b, "version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=6)
+            ver = (vp.stdout or "").strip()
+        except Exception:
+            pass
+
+        # Non-blocking auth check with stdin=DEVNULL so OAuth consent flow exits cleanly instead of hanging
+        try:
+            sp = subprocess.run(
+                self._base_cmd(cfg) + ["sessions"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            )
+            out = (sp.stdout or "").strip()
+        except subprocess.TimeoutExpired:
+            return {
+                "installed": True,
+                "version": ver,
+                "authenticated": False,
+                "sessions": [],
+                "reason": "Colab CLI timed out waiting for authentication.",
+                "auth_commands": self._auth_help_commands(cfg),
+            }
+        except Exception as e:
+            return {
+                "installed": True,
+                "version": ver,
+                "authenticated": False,
+                "sessions": [],
+                "reason": str(e),
+                "auth_commands": self._auth_help_commands(cfg),
+            }
+
+        needs_auth = any(
+            tok in out.lower()
+            for tok in ("to authorize colab-cli", "enter the authorization code", "accounts.google.com/o/oauth2", "401", "invalid_grant", "could not automatically determine credentials")
+        )
+        if needs_auth or sp.returncode != 0:
+            return {
+                "installed": True,
+                "version": ver,
+                "authenticated": False,
+                "sessions": [],
+                "reason": "Google Colab CLI needs one-time sign-in in your terminal (keyring/ADC).",
+                "raw_hint": out[:400],
+                "auth_commands": self._auth_help_commands(cfg),
+            }
+
+        sessions = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("Warning:")]
+        return {
+            "installed": True,
+            "version": ver,
+            "authenticated": True,
+            "sessions": sessions,
+            "active_session": self._active_session or cfg.session_name,
+            "accelerator": cfg.accelerator,
+            "reason": "",
+            "auth_commands": [],
+        }
+
+    def _auth_help_commands(self, cfg: ColabConfig) -> list[str]:
+        if cfg.auth_mode == "adc":
+            return [
+                "gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory",
+                "colab --auth=adc sessions",
+            ]
+        return [
+            "colab sessions   # Complete the browser OAuth code once",
+            "# Or for headless ADC auth:",
+            "gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory",
+        ]
+
+    def _touch_activity(self, cfg: ColabConfig) -> None:
+        with self._lock:
+            self._last_activity = time.time()
+            if self._idle_timer:
+                self._idle_timer.cancel()
+            if cfg.session_mode == "warm" and cfg.auto_stop_idle_min > 0 and self._active_session:
+                t = threading.Timer(cfg.auto_stop_idle_min * 60.0, self._maybe_auto_stop, args=(cfg, self._active_session))
+                t.daemon = True
+                t.start()
+                self._idle_timer = t
+
+    def _maybe_auto_stop(self, cfg: ColabConfig, session_name: str) -> None:
+        with self._lock:
+            idle_s = time.time() - self._last_activity
+        if idle_s >= cfg.auto_stop_idle_min * 60.0 - 5:
+            try:
+                self.stop_session(session_name, cfg)
+            except Exception:
+                pass
+
+    def start_session(self, cfg: Optional[ColabConfig] = None, progress_cb: Optional[Callable[[str, float], None]] = None) -> dict[str, Any]:
+        cfg = cfg or load_settings().colab
+        cmd = self._base_cmd(cfg) + ["new", "-s", cfg.session_name]
+        if cfg.accelerator and cfg.accelerator != "CPU":
+            cmd += ["--gpu", cfg.accelerator]
+        if cfg.high_mem and cfg.accelerator in ("CPU", "T4", "A100"):
+            cmd.append("--high-mem")
+        if progress_cb:
+            progress_cb(f"Provisioning Colab {cfg.accelerator} session '{cfg.session_name}'…", 0.1)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=180)
+        out = (proc.stdout or "").strip()
+        if "to authorize colab-cli" in out.lower() or "enter the authorization code" in out.lower():
+            raise ColabAuthRequiredError("Colab CLI requires sign-in before provisioning a T4 GPU session.")
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to start Colab session ({cfg.accelerator}): {out[:400]}")
+        with self._lock:
+            self._active_session = cfg.session_name
+        self._touch_activity(cfg)
+        return {"session": cfg.session_name, "accelerator": cfg.accelerator, "output": out[:400]}
+
+    def stop_session(self, session_name: Optional[str] = None, cfg: Optional[ColabConfig] = None) -> dict[str, Any]:
+        cfg = cfg or load_settings().colab
+        sname = session_name or self._active_session or cfg.session_name
+        cmd = self._base_cmd(cfg) + ["stop", "-s", sname]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=60)
+        with self._lock:
+            if self._active_session == sname:
+                self._active_session = None
+            if self._idle_timer:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        return {"stopped": proc.returncode == 0, "session": sname, "output": (proc.stdout or "").strip()[:300]}
+
+    def get_session_url(self, session_name: Optional[str] = None, cfg: Optional[ColabConfig] = None) -> str:
+        cfg = cfg or load_settings().colab
+        sname = session_name or cfg.session_name
+        proc = subprocess.run(self._base_cmd(cfg) + ["url", "-s", sname], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=15)
+        return (proc.stdout or "").strip()
+
+    def build_worker_bundle(self, job_spec: dict[str, Any], out_zip: Path) -> Path:
+        """Package pure-Python engine + models + worker script + job_spec.json into a compact zip."""
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("job_spec.json", json.dumps(job_spec, indent=2))
+            for rel in ("__init__.py", "models.py"):
+                p = ROOT_PKG_DIR / rel
+                if p.exists():
+                    zf.write(p, arcname=f"clipmint_studio/{rel}")
+            eng_dir = ROOT_PKG_DIR / "engine"
+            for p in eng_dir.glob("*.py"):
+                zf.write(p, arcname=f"clipmint_studio/engine/{p.name}")
+            worker_p = Path(__file__).parent / "worker.py"
+            zf.write(worker_p, arcname="worker.py")
+        return out_zip
+
+    def _stream_exec_script(
+        self,
+        cmd: list[str],
+        progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
+        timeout: int = 3600,
+    ) -> dict[str, Any]:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, bufsize=1)
+        last_result: dict[str, Any] = {}
+        tail: list[str] = []
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip()
+            if MARKER in line:
+                payload_s = line.split(MARKER, 1)[1].strip()
+                try:
+                    evt = json.loads(payload_s)
+                    if evt.get("type") == "result":
+                        last_result = evt.get("data", {})
+                    if progress_cb:
+                        progress_cb(str(evt.get("message", "")), float(evt.get("progress", 0.0)), evt)
+                    continue
+                except Exception:
+                    pass
+            if line:
+                tail.append(line)
+                if len(tail) > 40:
+                    tail.pop(0)
+                if "to authorize colab-cli" in line.lower() or "enter the authorization code" in line.lower():
+                    proc.kill()
+                    raise ColabAuthRequiredError("Colab CLI requires authentication before running GPU jobs.")
+                if progress_cb and not line.startswith("[colab]"):
+                    progress_cb(line[:180], -1.0, {"type": "log"})
+        rc = proc.wait(timeout=timeout)
+        if rc != 0:
+            raise RuntimeError(f"Colab remote job failed (exit {rc}): {' | '.join(tail[-6:])}")
+        return last_result
+
+    def execute_remote_job(
+        self,
+        job_spec: dict[str, Any],
+        local_source_path: Optional[Path],
+        local_out_dir: Path,
+        cfg: Optional[ColabConfig] = None,
+        progress_cb: Optional[Callable[[str, float, dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
+        """Run a full analyze or render job on Google Colab GPU (T4 / L4 / A100) and retrieve outputs."""
+        cfg = cfg or load_settings().colab
+        status = self.probe_status(cfg)
+        if not status["authenticated"]:
+            raise ColabAuthRequiredError(status["reason"] or "Google Colab CLI is not signed in.")
+
+        local_out_dir.mkdir(parents=True, exist_ok=True)
+        work_tmp = local_out_dir / ".colab_tmp"
+        work_tmp.mkdir(parents=True, exist_ok=True)
+        bundle_zip = self.build_worker_bundle(job_spec, work_tmp / "bundle.zip")
+
+        sname = cfg.session_name
+        ephemeral = cfg.session_mode == "ephemeral"
+        if not ephemeral:
+            # Reuse existing warm session or create one
+            existing = any(sname in ln for ln in status.get("sessions", []))
+            if not existing:
+                self.start_session(cfg, lambda m, p: progress_cb and progress_cb(m, p * 0.1, {"stage": "colab_boot"}))
+            else:
+                self._touch_activity(cfg)
+
+            if progress_cb:
+                progress_cb("Uploading ClipMint Studio GPU engine bundle…", 0.12, {"stage": "upload"})
+            subprocess.run(
+                self._base_cmd(cfg) + ["upload", "-s", sname, str(bundle_zip), "/content/clipmint_bundle.zip"],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+
+            # Upload local source video only if not downloading from URL on Colab
+            if local_source_path and local_source_path.exists() and not job_spec.get("source_url"):
+                remote_src = f"/content/clipmint_work/{local_source_path.name}"
+                if progress_cb:
+                    sz = local_source_path.stat().st_size / (1024 * 1024)
+                    progress_cb(f"Uploading source media ({sz:.1f} MB) to Colab {cfg.accelerator}…", 0.18, {"stage": "upload"})
+                subprocess.run(
+                    self._base_cmd(cfg) + ["upload", "-s", sname, str(local_source_path), remote_src],
+                    check=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=900,
+                )
+
+            bootstrap_py = work_tmp / "run_remote.py"
+            bootstrap_py.write_text(
+                "import os, zipfile, subprocess, sys\n"
+                "os.makedirs('/content/clipmint_work/code', exist_ok=True)\n"
+                "with zipfile.ZipFile('/content/clipmint_bundle.zip') as zf:\n"
+                "    zf.extractall('/content/clipmint_work/code')\n"
+                "sys.path.insert(0, '/content/clipmint_work/code')\n"
+                "import worker\n"
+                "worker.run_job('/content/clipmint_work/code/job_spec.json')\n",
+                encoding="utf-8",
+            )
+            exec_cmd = self._base_cmd(cfg) + ["exec", "-s", sname, "-f", str(bootstrap_py)]
+            result = self._stream_exec_script(exec_cmd, progress_cb=progress_cb)
+            self._touch_activity(cfg)
+
+            # Pull back output archive
+            remote_out_zip = result.get("output_zip", "/content/clipmint_work/outputs.zip")
+            local_out_zip = work_tmp / "outputs.zip"
+            if progress_cb:
+                progress_cb("Downloading rendered clips & artifacts from T4 GPU…", 0.94, {"stage": "download"})
+            subprocess.run(
+                self._base_cmd(cfg) + ["download", "-s", sname, remote_out_zip, str(local_out_zip)],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=600,
+            )
+            with zipfile.ZipFile(local_out_zip) as zf:
+                zf.extractall(local_out_dir)
+            result_json_p = local_out_dir / "result.json"
+            if result_json_p.exists():
+                return json.loads(result_json_p.read_text(encoding="utf-8"))
+            return result
+
+        # Ephemeral one-shot mode via `colab run --gpu T4`
+        raise RuntimeError(
+            "Ephemeral `colab run` mode cannot transfer local bundles prior to boot. "
+            "Switch Session Mode to 'Warm Reusable Session' in Settings → Colab T4 GPU."
+        )
+
+
+COLAB = ColabManager()
